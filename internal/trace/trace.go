@@ -4,6 +4,7 @@ package trace
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"time"
 
@@ -23,12 +24,12 @@ type Sample struct {
 
 // Trace is the exportable record of one attach session.
 type Trace struct {
-	Model        string         `json:"model"`
-	Topo         topo.Topo      `json:"topo"`
-	PID          int            `json:"pid"`
-	StartedAt    time.Time      `json:"started_at"`
-	EndedAt      time.Time      `json:"ended_at,omitempty"`
-	Samples      []Sample       `json:"samples"`
+	Model        string          `json:"model"`
+	Topo         topo.Topo       `json:"topo"`
+	PID          int             `json:"pid"`
+	StartedAt    time.Time       `json:"started_at"`
+	EndedAt      time.Time       `json:"ended_at,omitempty"`
+	Samples      []Sample        `json:"samples"`
 	FinalVerdict *thrash.Verdict `json:"final_verdict,omitempty"`
 }
 
@@ -76,28 +77,41 @@ func (tr *Trace) RateSeries() []float64 {
 }
 
 // Finalize computes and stores the aggregate final verdict across all samples
-// (mean per-token rate) and stamps the end time. Returns the verdict.
+// (aggregate bytes per token) and stamps the end time. Returns the verdict.
 func (tr *Trace) Finalize() thrash.Verdict {
 	tr.EndedAt = time.Now().UTC()
-	mean := meanRate(tr.Samples)
-	v := thrash.Judge(mean, tr.Topo)
+	v := thrash.Judge(AggregateBytesPerToken(tr.Samples), tr.Topo)
 	tr.FinalVerdict = &v
 	return v
 }
 
-func meanRate(samples []Sample) float64 {
-	var sum float64
-	var n int
-	for _, s := range samples {
-		if s.BytesPerToken > 0 {
-			sum += s.BytesPerToken
-			n++
+// AggregateBytesPerToken returns the trace-wide NVMe read rate over the
+// cumulative counters: total Δread_bytes / total Δtokens across consecutive
+// sample pairs whose token counter advanced (the same monotonic guard Append
+// uses, so a llama.cpp per-prompt counter reset is skipped rather than
+// underflowed).
+//
+// It deliberately does not average the per-sample BytesPerToken values: a
+// resident run reads nothing during most tokens, and averaging only the samples
+// that did read would score the run by its rare read bursts — a 10x
+// overestimate against the trace's own counters. Pairing cumulative counters
+// keeps every token in the denominator, which is what "aggregate bytes per
+// token" means. Returns 0 when no token delta was observed (unmeasured or
+// fully resident), the not-computable sentinel the verdict engine documents.
+func AggregateBytesPerToken(samples []Sample) float64 {
+	var readDelta, tokenDelta uint64
+	for i := 1; i < len(samples); i++ {
+		prev, cur := samples[i-1], samples[i]
+		if cur.TokensSoFar <= prev.TokensSoFar || cur.ReadBytes < prev.ReadBytes {
+			continue
 		}
+		readDelta += cur.ReadBytes - prev.ReadBytes
+		tokenDelta += cur.TokensSoFar - prev.TokensSoFar
 	}
-	if n == 0 {
+	if tokenDelta == 0 {
 		return 0
 	}
-	return sum / float64(n)
+	return float64(readDelta) / float64(tokenDelta)
 }
 
 // WriteFile encodes the trace as indented JSON to path. Atomic-ish: writes to
@@ -114,7 +128,10 @@ func (tr *Trace) WriteFile(path string) error {
 	return os.Rename(tmp, path)
 }
 
-// ReadFile loads a trace from a JSON file (used by the report command).
+// ReadFile loads a trace from a JSON file (used by the report command). The
+// decoded trace must pass Validate: a JSON document that merely parses (an empty
+// object, a truncated write, an unrelated file) otherwise renders a confident
+// "healthy warmup" report against a zero topology.
 func ReadFile(path string) (*Trace, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -124,5 +141,28 @@ func ReadFile(path string) (*Trace, error) {
 	if err := json.Unmarshal(b, &tr); err != nil {
 		return nil, err
 	}
+	if err := tr.Validate(); err != nil {
+		return nil, err
+	}
 	return &tr, nil
+}
+
+// Validate reports whether tr carries what a k3thrash trace must have: the model
+// name and the expert topology the run was judged against. Samples may be empty
+// — an attach stopped before its first tick is a real capture — so the sample
+// list is not required.
+func (tr *Trace) Validate() error {
+	switch {
+	case tr.Model == "":
+		return fmt.Errorf("not a k3thrash trace: model is empty")
+	case tr.Topo.Name == "":
+		return fmt.Errorf("not a k3thrash trace: topo.name is empty")
+	case tr.Topo.NExperts <= 0:
+		return fmt.Errorf("not a k3thrash trace: topo.n_experts is %d", tr.Topo.NExperts)
+	case tr.Topo.NActive <= 0:
+		return fmt.Errorf("not a k3thrash trace: topo.n_active is %d", tr.Topo.NActive)
+	case tr.Topo.ExpertPackedBytes <= 0:
+		return fmt.Errorf("not a k3thrash trace: topo.expert_packed_bytes is %d", tr.Topo.ExpertPackedBytes)
+	}
+	return nil
 }

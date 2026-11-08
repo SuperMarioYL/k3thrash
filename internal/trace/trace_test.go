@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,8 +51,8 @@ func TestAppendNoTokenAdvance(t *testing.T) {
 func TestRateSeries(t *testing.T) {
 	tr := New("kimi-k3", 1, topo.KimiK3())
 	now := time.Now().UTC()
-	tr.Append(Sample{T: now, ReadBytes: 0, TokensSoFar: 0})         // no delta
-	tr.Append(Sample{T: now.Add(time.Second), ReadBytes: 100, TokensSoFar: 1})   // 100 B/tok
+	tr.Append(Sample{T: now, ReadBytes: 0, TokensSoFar: 0})                        // no delta
+	tr.Append(Sample{T: now.Add(time.Second), ReadBytes: 100, TokensSoFar: 1})     // 100 B/tok
 	tr.Append(Sample{T: now.Add(2 * time.Second), ReadBytes: 350, TokensSoFar: 2}) // 250 B/tok
 	got := tr.RateSeries()
 	if len(got) != 2 {
@@ -182,5 +183,95 @@ func TestAppendTokenCounterReset(t *testing.T) {
 	rate = tr.Append(Sample{T: now.Add(200 * time.Millisecond), ReadBytes: 6_000, TokensSoFar: 4})
 	if rate != 500 { // 1000 bytes over 2 tokens
 		t.Errorf("rate after counting resumes = %g, want 500", rate)
+	}
+}
+
+func TestAggregateBytesPerToken(t *testing.T) {
+	// Nine tokens read nothing, the tenth reads 26e9 B. The aggregate rate must
+	// divide by all ten tokens (2.6e9 B/token), not average only the one
+	// reading sample (26e9 B/token, a 10x overestimate that classified a
+	// 0.10x-baseline run as partial warm at v0.3.0).
+	tr := New("kimi-k3", 1, topo.KimiK3())
+	now := time.Now().UTC()
+	for i := 0; i < 9; i++ {
+		tr.Append(Sample{T: now.Add(time.Duration(i) * time.Second), ReadBytes: 0, TokensSoFar: uint64(i)})
+	}
+	tr.Append(Sample{T: now.Add(9 * time.Second), ReadBytes: 26_000_000_000, TokensSoFar: 10})
+
+	if got := AggregateBytesPerToken(tr.Samples); got != 2_600_000_000 {
+		t.Errorf("AggregateBytesPerToken = %g, want 2.6e9 (26e9 over 10 tokens)", got)
+	}
+	v := tr.Finalize()
+	if v.NvmeBytesPerToken != 2_600_000_000 {
+		t.Errorf("final nvme_bytes_per_token = %g, want 2.6e9", v.NvmeBytesPerToken)
+	}
+	if v.Classification != "healthy_warmup" {
+		t.Errorf("classification = %q, want healthy_warmup (0.10x baseline)", v.Classification)
+	}
+	// The sparkline still shows the per-sample shape: one reading sample.
+	if got := len(tr.RateSeries()); got != 1 {
+		t.Errorf("RateSeries length = %d, want 1", got)
+	}
+}
+
+func TestAggregateSkipsTokenReset(t *testing.T) {
+	// The token-reset interval contributes neither bytes nor tokens (Append
+	// skips it too); the forward pair 2 -> 4 gives 1000 B over 2 tokens.
+	samples := []Sample{
+		{TokensSoFar: 10, ReadBytes: 1_000},
+		{TokensSoFar: 2, ReadBytes: 5_000},
+		{TokensSoFar: 4, ReadBytes: 6_000},
+	}
+	if got := AggregateBytesPerToken(samples); got != 500 {
+		t.Errorf("AggregateBytesPerToken = %g, want 500", got)
+	}
+	if got := AggregateBytesPerToken(nil); got != 0 {
+		t.Errorf("AggregateBytesPerToken(nil) = %g, want 0", got)
+	}
+	if got := AggregateBytesPerToken([]Sample{{TokensSoFar: 7, ReadBytes: 90}}); got != 0 {
+		t.Errorf("AggregateBytesPerToken(single sample) = %g, want 0", got)
+	}
+}
+
+func TestReadFileRejectsNonTrace(t *testing.T) {
+	// report used to accept any JSON object and render a confident "healthy
+	// warmup" diagnosis; an empty object, a foreign document or a trace with no
+	// topology must be rejected instead.
+	cases := map[string]string{
+		"empty object":    `{}`,
+		"foreign json":    `{"schema":1,"steps":[]}`,
+		"no topo":         `{"model":"kimi-k3","samples":[]}`,
+		"zero baseline":   `{"model":"kimi-k3","topo":{"name":"kimi-k3"}}`,
+		"missing experts": `{"model":"kimi-k3","topo":{"name":"kimi-k3","n_active":16,"expert_packed_bytes":1610612736}}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "trace.json")
+			if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+				t.Fatalf("write fixture: %v", err)
+			}
+			if _, err := ReadFile(path); err == nil {
+				t.Fatal("ReadFile accepted a non-trace document")
+			} else if !strings.Contains(err.Error(), "not a k3thrash trace") {
+				t.Errorf("error = %q, want it to name the trace contract", err)
+			}
+		})
+	}
+}
+
+func TestReadFileAcceptsEmptySampleTrace(t *testing.T) {
+	// An attach stopped before its first tick still writes a valid trace.
+	tr := New("kimi-k3", 1, topo.KimiK3())
+	tr.Finalize()
+	path := filepath.Join(t.TempDir(), "trace.json")
+	if err := tr.WriteFile(path); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	loaded, err := ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile rejected a zero-sample capture: %v", err)
+	}
+	if len(loaded.Samples) != 0 {
+		t.Errorf("samples = %d, want 0", len(loaded.Samples))
 	}
 }

@@ -28,7 +28,10 @@ type Verdict struct {
 	// RereadRateX = 1 / ReuseRatio — "re-read rate times reuse".
 	// <1 = healthy; ~1 = boundary; >2 = pathological.
 	RereadRateX float64 `json:"reread_rate_x"`
-	// Classification is the human-readable bucket.
+	// Classification is the human-readable bucket. It stays HealthyWarmup in
+	// the not-computable branches (ReuseRatio/RereadRateX 0) so the serialized
+	// schema keeps its three documented values; the rendered lines say "not
+	// computable" instead of claiming a healthy measurement.
 	Classification string `json:"classification"`
 	// NvmeBytesPerToken is the measured Δread_bytes/Δtokens feeding the verdict.
 	NvmeBytesPerToken float64 `json:"nvme_bytes_per_token"`
@@ -92,15 +95,27 @@ func classify(rereadRateX float64) string {
 	}
 }
 
+// notComputable is the rendered text for the degenerate branches: RereadRateX
+// 0 means no per-token rate could be measured (no token delta, or no NVMe read
+// at all), so there is no reuse reading to report.
+const notComputable = "not computable (no measurable read per token)"
+
 // OneLine renders the rolling one-line verdict an operator reads live and
 // pastes into an issue thread, e.g.:
 //
 //	re-read rate 3.2× reuse: pathological thrash
 //	re-read rate 0.9× reuse: healthy warmup
+//	re-read rate n/a: not computable (no measurable read per token)
 //
 // The "× reuse" suffix echoes the mvp_plan readme pitch so the verdict an
-// operator shares matches the README's framing verbatim.
+// operator shares matches the README's framing verbatim. The n/a line matters:
+// the default attach mode (no --token-source) never advances the token counter,
+// and printing "0.0× reuse: healthy warmup" there told a thrashing rig it was
+// healthy.
 func (v Verdict) OneLine() string {
+	if v.RereadRateX <= 0 {
+		return "re-read rate n/a: " + notComputable
+	}
 	return fmt.Sprintf("re-read rate %.1f× reuse: %s", v.RereadRateX, prettify(v.Classification))
 }
 
@@ -117,14 +132,21 @@ func prettify(c string) string {
 }
 
 // Summary renders the multi-line block used at the top of the ASCII report.
+// The not-computable branches render n/a for both the rate and the
+// classification so the block never reports a measurement it does not have.
 func (v Verdict) Summary() string {
 	reuse := "n/a"
 	if v.ReuseRatio > 0 {
 		reuse = fmt.Sprintf("%.2f", v.ReuseRatio)
 	}
+	rate, class := "n/a", notComputable
+	if v.RereadRateX > 0 {
+		rate = fmt.Sprintf("%.2f× reuse", v.RereadRateX)
+		class = prettify(v.Classification)
+	}
 	return fmt.Sprintf(
-		"re-read rate %.2f× reuse | reuse ratio %s | classification: %s\nnvme read %.2f B/token (pathological baseline %.2f B/token)",
-		v.RereadRateX, reuse, prettify(v.Classification),
+		"re-read rate %s | reuse ratio %s | classification: %s\nnvme read %.2f B/token (pathological baseline %.2f B/token)",
+		rate, reuse, class,
 		v.NvmeBytesPerToken, v.ExpectedMinReadPerToken,
 	)
 }

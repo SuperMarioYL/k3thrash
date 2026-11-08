@@ -102,7 +102,7 @@ go run ./cmd/k3thrash report trace.json
 
 ## Configuration
 
-attach uses --pid, --token-source (file/FIFO or - for stdin), --out, --interval-ms and --no-verdict. Use a positive interval; the default is 100ms. The built-in registry supports kimi-k3 and its aliases. Ratio <1 is healthy_warmup, 1 to <2 is partial_warm, and >=2 is pathological_thrash; these are diagnostic buckets, not independently calibrated expert-residency measurements.
+attach uses --pid, --expert-topo, --token-source (file/FIFO or - for stdin), --out, --interval-ms, --duration and --no-verdict. Use a positive interval; the default is 100ms, and --duration stops the capture and writes the trace. The built-in registry supports kimi-k3 and its aliases. Ratio <1 is healthy_warmup, 1 to <2 is partial_warm, and >=2 is pathological_thrash; these are diagnostic buckets, not independently calibrated expert-residency measurements.
 
 ## Integrations and responsibilities
 

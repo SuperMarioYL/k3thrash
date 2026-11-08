@@ -102,7 +102,7 @@ go run ./cmd/k3thrash report trace.json
 
 ## 配置
 
-attach 提供 --pid、--token-source（文件/FIFO 或 - 标准输入）、--out、--interval-ms 与 --no-verdict。采样间隔应为正数，默认 100ms。内置注册表支持 kimi-k3 及其别名。比值 <1 为 healthy_warmup，1 到 <2 为 partial_warm，>=2 为 pathological_thrash；这些是诊断分类，不是独立标定的专家驻留测量。
+attach 提供 --pid、--expert-topo、--token-source（文件/FIFO 或 - 标准输入）、--out、--interval-ms、--duration 与 --no-verdict。采样间隔应为正数，默认 100ms；--duration 到期后自动停止并写出轨迹。内置注册表支持 kimi-k3 及其别名。比值 <1 为 healthy_warmup，1 到 <2 为 partial_warm，>=2 为 pathological_thrash；这些是诊断分类，不是独立标定的专家驻留测量。
 
 ## 集成与职责分工
 

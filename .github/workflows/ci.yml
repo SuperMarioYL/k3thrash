@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   test:
-    name: build + vet + test
+    name: gofmt + build + vet + test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +22,8 @@ jobs:
         run: |
           go mod tidy
           git diff --exit-code go.mod go.sum
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
       - name: build
         run: go build ./...
       - name: vet

@@ -108,3 +108,46 @@ func TestJudgeDegenerateJSONSafe(t *testing.T) {
 		}
 	}
 }
+
+func TestNotComputableRendering(t *testing.T) {
+	// The default attach mode (no --token-source) never advances the token
+	// counter, so every rate is 0 and the verdict lands in the not-computable
+	// branch. The human strings must say so instead of printing
+	// "0.0× reuse: healthy warmup" — v0.3.0 told a thrashing rig it was healthy
+	// while the adjacent Summary line said "reuse ratio n/a".
+	tt := topo.KimiK3()
+	for name, v := range map[string]Verdict{
+		"no_token_delta": Judge(0, tt),
+		"degenerate":     Judge(12_345, topo.Topo{}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			line := v.OneLine()
+			if strings.Contains(line, "0.0×") {
+				t.Errorf("OneLine claims a 0.0x reading for an unmeasured run: %q", line)
+			}
+			if !strings.Contains(line, "n/a") || !strings.Contains(line, "not computable") {
+				t.Errorf("OneLine = %q, want n/a + not computable", line)
+			}
+			sum := v.Summary()
+			if !strings.Contains(sum, "classification: not computable") {
+				t.Errorf("Summary = %q, want classification: not computable", sum)
+			}
+			if strings.Contains(sum, "classification: healthy warmup") {
+				t.Errorf("Summary claims a healthy measurement it does not have: %q", sum)
+			}
+			// The serialized contract keeps the v0.2.0 sentinel values.
+			if v.Classification != HealthyWarmup || v.ReuseRatio != 0 || v.RereadRateX != 0 {
+				t.Errorf("serialized sentinel changed: %+v", v)
+			}
+		})
+	}
+}
+
+func TestMeasuredRenderingUnchanged(t *testing.T) {
+	tt := topo.KimiK3()
+	baseline := topo.ExpectedMinReadPerToken(tt)
+	if got, want := Judge(baseline*3.0, tt).Summary(),
+		"re-read rate 3.00× reuse | reuse ratio 0.33 | classification: pathological thrash"; !strings.HasPrefix(got, want) {
+		t.Errorf("Summary = %q, want prefix %q", got, want)
+	}
+}

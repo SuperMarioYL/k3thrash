@@ -11,7 +11,7 @@
   "meta": {
     "visual_style": "neon-particle",
     "demo_source": "docs/demo-results.json",
-    "content_version": "v0.3.0"
+    "content_version": "v0.4.0"
   },
   "hero": {
     "headline": {
@@ -208,8 +208,8 @@
           "zh": "配置"
         },
         "body": {
-          "en": "attach uses --pid, --token-source (file/FIFO or - for stdin), --out, --interval-ms, --duration (bounded capture) and --no-verdict. Use a positive interval; the default is 100ms. The built-in registry supports kimi-k3 and its aliases. Ratio <1 is healthy_warmup, 1 to <2 is partial_warm, and >=2 is pathological_thrash; these are diagnostic buckets, not independently calibrated expert-residency measurements.",
-          "zh": "attach 提供 --pid、--token-source（文件/FIFO 或 - 标准输入）、--out、--interval-ms、--duration（限时采样）与 --no-verdict。采样间隔应为正数，默认 100ms。内置注册表支持 kimi-k3 及其别名。比值 <1 为 healthy_warmup，1 到 <2 为 partial_warm，>=2 为 pathological_thrash；这些是诊断分类，不是独立标定的专家驻留测量。"
+          "en": "attach uses --pid, --expert-topo, --token-source (file/FIFO or - for stdin), --out, --interval-ms, --duration (bounded capture) and --no-verdict. Use a positive interval; the default is 100ms. The built-in registry supports kimi-k3 and its aliases. Ratio <1 is healthy_warmup, 1 to <2 is partial_warm, and >=2 is pathological_thrash; these are diagnostic buckets, not independently calibrated expert-residency measurements.",
+          "zh": "attach 提供 --pid、--expert-topo、--token-source（文件/FIFO 或 - 标准输入）、--out、--interval-ms、--duration（限时采样）与 --no-verdict。采样间隔应为正数，默认 100ms。内置注册表支持 kimi-k3 及其别名。比值 <1 为 healthy_warmup，1 到 <2 为 partial_warm，>=2 为 pathological_thrash；这些是诊断分类，不是独立标定的专家驻留测量。"
         }
       },
       {

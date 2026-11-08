@@ -39,9 +39,10 @@ samples to trace.json for the report command.
 
 Linux-only (the sampler reads /proc/<pid>/io). Wire the tokensource to your
 llama.cpp stderr, e.g. ` + "`" + `llama-cli ... 2> /tmp/k3.fifo` + "`" + ` then pass
---token-source /tmp/k3.fifo. If --token-source is empty, the verdict uses the
-read-rate alone with the topo baseline (no per-token delta). --duration stops
-the capture automatically and writes the trace (default 0 = run until Ctrl-C).`,
+--token-source /tmp/k3.fifo. Without --token-source the token counter never
+advances, so no per-token rate can be computed: the trace records raw
+read_bytes and the verdict renders n/a (not computable). --duration stops the
+capture automatically and writes the trace (default 0 = run until Ctrl-C).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runAttach(pid, expertTopo, tokenSource, outPath, intervalMs, durationS, noVerdict)
 		},
@@ -52,7 +53,7 @@ the capture automatically and writes the trace (default 0 = run until Ctrl-C).`,
 	c.Flags().StringVarP(&outPath, "out", "o", "trace.json", "output trace JSON path")
 	c.Flags().IntVar(&intervalMs, "interval-ms", 100, "sample interval in ms (default 100 = 10Hz)")
 	c.Flags().IntVar(&durationS, "duration", 0, "stop and write the trace after N seconds (0 = run until Ctrl-C)")
-	c.Flags().BoolVar(&noVerdict, "no-verdict", false, "stream raw read-bytes/s only, skip the verdict line")
+	c.Flags().BoolVar(&noVerdict, "no-verdict", false, "stream raw read_bytes only, skip the verdict line")
 	_ = c.MarkFlagRequired("pid")
 	return c
 }
@@ -136,7 +137,7 @@ func sampleLoop(ctx context.Context, sampler procio.Sampler, tl *tokensource.Tai
 	// Rolling window for the live verdict (last 20 samples → 2s at 10Hz,
 	// smoothed for jitter).
 	const windowSize = 20
-	window := make([]float64, 0, windowSize)
+	window := make([]trace.Sample, 0, windowSize)
 
 	for {
 		select {
@@ -163,23 +164,23 @@ func sampleLoop(ctx context.Context, sampler procio.Sampler, tl *tokensource.Tai
 			if tl != nil {
 				tokens = tl.CurrentTokens()
 			}
-			rate := tr.Append(trace.Sample{
+			smp := trace.Sample{
 				T:           s.T,
 				ReadBytes:   s.ReadBytes,
 				TokensSoFar: tokens,
-			})
+			}
+			rate := tr.Append(smp)
 			// Live line: timestamp, read_bytes cumulative, rate B/tok.
 			fmt.Printf("t=%s read=%d B", s.T.Format("15:04:05.000"), s.ReadBytes)
 			if rate > 0 {
 				fmt.Printf(" rate=%.0f B/tok", rate)
 			}
+			window = append(window, smp)
+			if len(window) > windowSize {
+				window = window[1:]
+			}
 			if !noVerdict && rate > 0 {
-				window = append(window, rate)
-				if len(window) > windowSize {
-					window = window[1:]
-				}
-				mean := meanFloat(window)
-				v := thrash.Judge(mean, tr.Topo)
+				v := thrash.Judge(trace.AggregateBytesPerToken(window), tr.Topo)
 				fmt.Printf("  %s", v.OneLine())
 			}
 			fmt.Println()
@@ -195,15 +196,4 @@ func persistTrace(tr *trace.Trace, outPath string) (thrash.Verdict, error) {
 		return v, fmt.Errorf("write trace %s: %w", outPath, err)
 	}
 	return v, nil
-}
-
-func meanFloat(xs []float64) float64 {
-	if len(xs) == 0 {
-		return 0
-	}
-	var sum float64
-	for _, x := range xs {
-		sum += x
-	}
-	return sum / float64(len(xs))
 }

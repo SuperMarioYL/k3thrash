@@ -8,9 +8,9 @@ package topo
 // and how big one packed expert is on the NVMe bus.
 type Topo struct {
 	Name              string `json:"name"`
-	NExperts          int    `json:"n_experts"`            // total routed experts (kimi-k3: 896)
-	NActive           int    `json:"n_active"`             // experts active per token (kimi-k3: 16)
-	ExpertPackedBytes int64  `json:"expert_packed_bytes"`  // size of one packed expert on disk (kimi-k3: ~1.6 GiB packed-4-bit)
+	NExperts          int    `json:"n_experts"`           // total routed experts (kimi-k3: 896)
+	NActive           int    `json:"n_active"`            // experts active per token (kimi-k3: 16)
+	ExpertPackedBytes int64  `json:"expert_packed_bytes"` // size of one packed expert on disk (kimi-k3: ~1.6 GiB packed-4-bit)
 }
 
 // KimiK3 returns the topology for Moonshot AI Kimi K3 (1.56 TB sparse-MoE,

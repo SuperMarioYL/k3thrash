@@ -106,6 +106,27 @@ func TestReportCommandBadPath(t *testing.T) {
 	}
 }
 
+func TestReportCommandRejectsNonTrace(t *testing.T) {
+	// v0.3.0 rendered a full "healthy warmup" report for any JSON object, so a
+	// mistyped path or a truncated trace produced a publishable fake diagnosis.
+	path := filepath.Join(t.TempDir(), "not-a-trace.json")
+	if err := os.WriteFile(path, []byte(`{"unrelated": true}`), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	cmd := newReportCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{path})
+	err := cmd.ExecuteContext(context.Background())
+	if err == nil {
+		t.Fatalf("report accepted a non-trace document and printed:\n%s", out.String())
+	}
+	if !strings.Contains(err.Error(), "not a k3thrash trace") {
+		t.Errorf("error = %q, want the trace contract named", err)
+	}
+}
+
 func TestRootVersion(t *testing.T) {
 	root := newRoot()
 	var out bytes.Buffer
@@ -153,8 +174,6 @@ func TestRootHasSubcommands(t *testing.T) {
 		}
 	}
 }
-
-var _ = os.Stdout // keep os imported if future tests need it
 
 // fakeSampler feeds a fixed sequence of IOSamples then a terminal error, so
 // the pid-death path (sampler failing mid-attach) is testable on any host.

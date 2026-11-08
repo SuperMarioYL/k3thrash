@@ -4,6 +4,50 @@ All notable changes to k3thrash are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.4.0] — 2026-11-09
+
+Correctness release from the post-ship grill: the verdict divides the read
+bytes by every decoded token instead of skipping the tokens that read nothing,
+an unmeasurable rate now says so instead of claiming health, `report` refuses
+input that is not a trace, and the tree is gofmt-clean behind a CI gate.
+
+### aggregate-rate-per-token
+- The saved and streaming verdicts now report total `Δread_bytes / Δtokens`
+  over the whole trace instead of the mean of only the samples that read
+  something. A resident run reads nothing on most tokens, so the old mean
+  scored it by its rare read bursts: a 10-sample trace that truly ran at
+  0.10× the baseline printed `1.01× reuse: partial warm` (a 10× overestimate).
+  `trace.AggregateBytesPerToken` is now the single arithmetic used by both
+  `Finalize` and the live rolling window in `attach`.
+
+### unmeasured-verdict-honesty
+- `re-read rate 0.0× reuse: healthy warmup` is gone. When no per-token rate
+  can be computed — the default `attach` mode with no `--token-source`, or a
+  degenerate topology — the one-liner and the report summary render
+  `re-read rate n/a: not computable (no measurable read per token)`, matching
+  the `reuse ratio n/a` the summary already printed. The serialized
+  classification keeps its documented `healthy_warmup` sentinel.
+- `attach --help` no longer claims a read-rate-only fallback that never
+  existed, `--no-verdict` no longer promises a per-second read rate it does
+  not print (it prints cumulative `read_bytes`), and both READMEs list
+  `--duration` and `--expert-topo` in the flag rundown.
+
+### report-input-validation
+- `k3thrash report` validates what it loads: a document that parses but is not
+  a trace (an empty object, an unrelated JSON file, a truncated write, a
+  missing topology) now fails with `not a k3thrash trace: <field>` and a
+  non-zero exit instead of printing a confident `healthy warmup` verdict. A
+  capture with zero samples stays valid.
+
+### gofmt-ci-gate
+- `gofmt -l .` printed three files at v0.3.0 while CI stayed green; the tree is
+  formatted and `ci.yml` now fails on any unformatted file.
+
+### release-lockstep-v040
+- Every version surface moves to v0.4.0 in lockstep (VERSION, the Go constant,
+  this entry, `web/site.json`), guarded by a new lockstep test that asserts all
+  four agree. Nothing guarded them before.
+
 ## [v0.3.0] — 2026-10-11
 
 Fix-led release from the post-ship grill: the token-source contract now

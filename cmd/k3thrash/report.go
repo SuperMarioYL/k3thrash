@@ -29,8 +29,7 @@ r/LocalLLaMA / 掘金 / V2EX thread to share the diagnosis.`,
 			// If the trace was never finalized (e.g. attach crashed), compute a
 			// best-effort verdict now so the report still renders something.
 			if tr.FinalVerdict == nil {
-				v := tr.Finalize()
-				_ = v
+				tr.Finalize()
 			}
 			fmt.Fprint(cmd.OutOrStdout(), render.Report(tr))
 			return nil
