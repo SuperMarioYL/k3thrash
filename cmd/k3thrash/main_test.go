@@ -584,7 +584,10 @@ func TestOpenTokenSourceWithWriter(t *testing.T) {
 	// waits on a Close that cannot wake it. The stronger "Close wakes a read
 	// held open by the producer" contract is asserted in
 	// fifo_close_linux_test.go, where the FIFO descriptor is pollable; attach
-	// itself is Linux-only.
+	// itself is Linux-only. There is deliberately no darwin test for Close
+	// concurrent with a blocked os.File read: no product path needs it, because
+	// attach rejects macOS before the token source opens, and the
+	// reader-interface contract is covered by TestCloseUnblocksWait.
 	fifo := mustMkfifo(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

@@ -18,10 +18,12 @@ rate whose label matches its bucket.
   after attach starts are parsed (earlier releases read to EOF at open time and
   froze the counter at zero). A line split across two writes is parsed exactly
   once, and an over-long line still stops the reader with `bufio.ErrTooLong`.
-- `tokensource.Tailer` exposes `Err()` and `Exited()`. A clean stream end prints
-  one `token source ended at N tokens — the per-token rate no longer advances`
-  notice and the capture continues; a read error persists the trace first and
-  then fails with the source name and count.
+- `tokensource.Tailer` exposes `Err()` and `Exited()`. A FIFO or stdin stream that
+  reaches EOF prints one `token source ended at N tokens — the per-token rate no
+  longer advances` notice and the capture continues; a followed regular file has
+  no EOF, so it keeps following until Ctrl-C/`--duration` and prints no end
+  notice. A read error persists the trace first and then fails with the source
+  name and count.
 - An unmeasured run no longer prints `0.00 B/token`: `Verdict.Measured`
   (`json:"-"`, re-derived by `ReadFile`) drives `nvme read n/a`, while a measured
   0 B/token resident run keeps `0.00`. `JudgeWithTokenDelta` carries the token
