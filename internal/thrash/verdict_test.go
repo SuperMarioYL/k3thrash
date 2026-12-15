@@ -151,3 +151,46 @@ func TestMeasuredRenderingUnchanged(t *testing.T) {
 		t.Errorf("Summary = %q, want prefix %q", got, want)
 	}
 }
+
+func TestJudgeWithTokenDeltaMeasuredRendering(t *testing.T) {
+	// The zero-rate sentinel covers two different facts. A measured 0 B/token
+	// (tokens advanced, none read — fully resident) keeps its 0.00; an
+	// unmeasured run (no token delta at all) renders n/a.
+	tt := topo.KimiK3()
+	sum := JudgeWithTokenDelta(0, 50, tt).Summary()
+	if !strings.Contains(sum, "nvme read 0.00 B/token") {
+		t.Errorf("measured 0 B/token Summary = %q, want nvme read 0.00 B/token", sum)
+	}
+	if !strings.Contains(sum, "classification: not computable") {
+		t.Errorf("measured 0 B/token Summary = %q, want the not-computable classification", sum)
+	}
+
+	for name, v := range map[string]Verdict{
+		"zero_delta": JudgeWithTokenDelta(0, 0, tt),
+		"judge":      Judge(0, tt),
+	} {
+		t.Run(name, func(t *testing.T) {
+			sum := v.Summary()
+			if !strings.Contains(sum, "nvme read n/a") {
+				t.Errorf("Summary = %q, want nvme read n/a", sum)
+			}
+			if strings.Contains(sum, "nvme read 0.00") {
+				t.Errorf("Summary pasted an unmeasured 0.00: %q", sum)
+			}
+			if v.Measured {
+				t.Errorf("Measured = true for an unmeasured verdict")
+			}
+		})
+	}
+}
+
+func TestVerdictMeasuredNotSerialized(t *testing.T) {
+	// The trace schema must not gain the display-only Measured flag.
+	b, err := json.Marshal(JudgeWithTokenDelta(0, 50, topo.KimiK3()))
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if strings.Contains(strings.ToLower(string(b)), "measured") {
+		t.Errorf("serialized verdict carries the display flag: %s", b)
+	}
+}

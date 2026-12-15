@@ -80,9 +80,26 @@ func (tr *Trace) RateSeries() []float64 {
 // (aggregate bytes per token) and stamps the end time. Returns the verdict.
 func (tr *Trace) Finalize() thrash.Verdict {
 	tr.EndedAt = time.Now().UTC()
-	v := thrash.Judge(AggregateBytesPerToken(tr.Samples), tr.Topo)
+	v := thrash.JudgeWithTokenDelta(AggregateBytesPerToken(tr.Samples), TokenDelta(tr.Samples), tr.Topo)
 	tr.FinalVerdict = &v
 	return v
+}
+
+// TokenDelta returns the decode tokens observed between consecutive samples,
+// using the same monotonic guards as AggregateBytesPerToken: an interval where
+// the token counter did not advance, or went backwards (the per-prompt reset),
+// contributes nothing. The verdict uses it to tell "nothing was measured" from
+// a measured 0 B/token.
+func TokenDelta(samples []Sample) uint64 {
+	var delta uint64
+	for i := 1; i < len(samples); i++ {
+		prev, cur := samples[i-1], samples[i]
+		if cur.TokensSoFar <= prev.TokensSoFar || cur.ReadBytes < prev.ReadBytes {
+			continue
+		}
+		delta += cur.TokensSoFar - prev.TokensSoFar
+	}
+	return delta
 }
 
 // AggregateBytesPerToken returns the trace-wide NVMe read rate over the
@@ -143,6 +160,12 @@ func ReadFile(path string) (*Trace, error) {
 	}
 	if err := tr.Validate(); err != nil {
 		return nil, err
+	}
+	// Measured is json:"-" so it is not stored; a saved trace carries the
+	// evidence in its samples. Without this, report would render the stored
+	// verdict's measured rate as "nvme read n/a".
+	if tr.FinalVerdict != nil {
+		tr.FinalVerdict.Measured = TokenDelta(tr.Samples) > 0
 	}
 	return &tr, nil
 }

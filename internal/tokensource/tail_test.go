@@ -1,7 +1,10 @@
 package tokensource
 
 import (
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -164,5 +167,228 @@ func TestCloseAfterEOF(t *testing.T) {
 	}
 	if got := tl.CurrentTokens(); got != 7 {
 		t.Errorf("CurrentTokens after Close = %d, want 7", got)
+	}
+}
+
+// perfPrompt / perfEval / perfTotal render stock llama.cpp perf lines.
+func perfPrompt(tokens int) string {
+	return fmt.Sprintf("print_timings: prompt eval time =    906.02 ms / %5d tokens (   26.65 ms per token,   37.53 tokens per second)\n", tokens)
+}
+
+func perfEval(runs int) string {
+	return fmt.Sprintf("print_timings:        eval time =  31680.83 ms / %5d runs   (   31.68 ms per token,   31.56 tokens per second)\n", runs)
+}
+
+func perfTotal(tokens int) string {
+	return fmt.Sprintf("print_timings:       total time =  32586.85 ms / %5d tokens\n", tokens)
+}
+
+func perfBlock(prompt, runs int) string {
+	return perfPrompt(prompt) + perfEval(runs) + perfTotal(prompt+runs)
+}
+
+func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for %s", timeout, what)
+}
+
+func appendToFile(t *testing.T, path, s string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open %s for append: %v", path, err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(s); err != nil {
+		t.Fatalf("append to %s: %v", path, err)
+	}
+}
+
+func TestTailerFollowsRegularFile(t *testing.T) {
+	// New on a regular file must follow it: v0.4.0 read to EOF at open time
+	// (normally zero bytes), so every attach sample recorded 0 tokens and the
+	// per-token rate could never be measured.
+	path := filepath.Join(t.TempDir(), "decode.log")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatalf("create token source: %v", err)
+	}
+	tl, err := New(path)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer tl.Close()
+	// Let a single-pass reader reach EOF before appending: the test must prove
+	// following, not win a scheduling race against the reader.
+	time.Sleep(100 * time.Millisecond)
+
+	appendToFile(t, path, perfPrompt(34)+perfEval(1000))
+	waitFor(t, "CurrentTokens to reach 1034", 2*time.Second, func() bool {
+		return tl.CurrentTokens() == 1034
+	})
+
+	closed := make(chan error, 1)
+	go func() { closed <- tl.Close() }()
+	select {
+	case cerr := <-closed:
+		if cerr != nil {
+			t.Errorf("Close: %v", cerr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return within 2s on a followed file")
+	}
+	if err := tl.Err(); err != nil {
+		t.Errorf("Err after Close = %v, want nil (a clean stop)", err)
+	}
+}
+
+func TestTailerFollowsAppendedLegacyTokens(t *testing.T) {
+	// A pre-populated file is parsed, and legacy token lines appended later
+	// advance the counter from where it was.
+	path := filepath.Join(t.TempDir(), "decode.log")
+	if err := os.WriteFile(path, []byte("token 3\n"), 0o644); err != nil {
+		t.Fatalf("create token source: %v", err)
+	}
+	tl, err := New(path)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer tl.Close()
+
+	waitFor(t, "CurrentTokens to see the pre-existing line", 2*time.Second, func() bool {
+		return tl.CurrentTokens() == 3
+	})
+	for i := 4; i <= 40; i++ {
+		appendToFile(t, path, fmt.Sprintf("token %d\n", i))
+	}
+	waitFor(t, "CurrentTokens to reach 40", 2*time.Second, func() bool {
+		return tl.CurrentTokens() == 40
+	})
+}
+
+func TestTailerFollowsSplitLineOnce(t *testing.T) {
+	// A line appended in two writes split mid-line must not be parsed until its
+	// newline arrives, and must then be parsed exactly once.
+	path := filepath.Join(t.TempDir(), "decode.log")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatalf("create token source: %v", err)
+	}
+	tl, err := New(path)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer tl.Close()
+	time.Sleep(100 * time.Millisecond)
+
+	// Half of the prompt line's count: no newline yet.
+	appendToFile(t, path, "print_timings: prompt eval time =    906.02 ms / 3")
+	time.Sleep(250 * time.Millisecond)
+	if got := tl.CurrentTokens(); got != 0 {
+		t.Fatalf("CurrentTokens = %d while the line is incomplete, want 0", got)
+	}
+
+	appendToFile(t, path, "4 tokens (   26.65 ms per token,   37.53 tokens per second)\n"+perfEval(1000))
+	waitFor(t, "CurrentTokens to reach 1034", 2*time.Second, func() bool {
+		return tl.CurrentTokens() == 1034
+	})
+	// If the resumed scan re-parsed the line, the count would be 2068.
+	time.Sleep(150 * time.Millisecond)
+	if got := tl.CurrentTokens(); got != 1034 {
+		t.Errorf("CurrentTokens = %d after the newline, want 1034 (never double-counted)", got)
+	}
+}
+
+func TestTailerFollowsFileStopsOnLongLine(t *testing.T) {
+	// An over-long line still ends the reader with bufio.ErrTooLong, and the
+	// pre-line count survives so the failure is diagnosable.
+	path := filepath.Join(t.TempDir(), "decode.log")
+	if err := os.WriteFile(path, []byte(perfPrompt(34)+perfEval(1000)), 0o644); err != nil {
+		t.Fatalf("create token source: %v", err)
+	}
+	tl, err := New(path)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer tl.Close()
+	waitFor(t, "CurrentTokens to reach 1034", 2*time.Second, func() bool {
+		return tl.CurrentTokens() == 1034
+	})
+
+	appendToFile(t, path, strings.Repeat("x", (1<<20)+16))
+	waitFor(t, "the reader to exit on the over-long line", 2*time.Second, tl.Exited)
+	if err := tl.Err(); err == nil || !strings.Contains(err.Error(), "token too long") {
+		t.Fatalf("Err = %v, want a token-too-long scanner error", err)
+	}
+	if got := tl.CurrentTokens(); got != 1034 {
+		t.Errorf("CurrentTokens = %d after the over-long line, want the pre-line 1034", got)
+	}
+
+	// The reader has exited: later appends are not counted.
+	appendToFile(t, path, "\n"+perfPrompt(34)+perfEval(1000))
+	time.Sleep(150 * time.Millisecond)
+	if got := tl.CurrentTokens(); got != 1034 {
+		t.Errorf("CurrentTokens = %d after appending past the dead reader, want 1034", got)
+	}
+}
+
+func TestTailerPerfBlocksAccumulate(t *testing.T) {
+	// The stock cumulative shape keeps the m8 per-component max (34/1000 then
+	// 68/2000 → 2068). A block whose own total does not advance comes from a
+	// source that restarted between requests; it is folded into a running base
+	// instead of stalling the counter.
+	cases := []struct {
+		name       string
+		transcript string
+		want       uint64
+	}{
+		{"cumulative", perfBlock(34, 1000) + perfBlock(68, 2000), 2068},
+		{"cumulative_without_total_lines", perfPrompt(34) + perfEval(1000) + perfPrompt(68) + perfEval(2000), 2068},
+		{"reset_same_total", perfBlock(34, 1000) + perfBlock(34, 1000), 2068},
+		{"reset_without_total_lines", perfPrompt(34) + perfEval(1000) + perfPrompt(34) + perfEval(1000), 2068},
+		{"reset_smaller_total", perfBlock(34, 1000) + perfBlock(34, 500), 1568},
+		{"single_block", perfBlock(34, 1000), 1034},
+		{"total_line_only", perfTotal(1034), 0},
+		// Not a stock llama.cpp shape: textually indistinguishable from
+		// cumulative, so it is read as cumulative (documented in out_of_scope).
+		{"growing_per_generation_is_cumulative", perfBlock(34, 1000) + perfBlock(34, 2000), 2034},
+		{"legacy_fallback", "token 3\ntoken 40\n", 40},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tl := NewFromReader(strings.NewReader(c.transcript))
+			tl.Wait()
+			if got := tl.CurrentTokens(); got != c.want {
+				t.Errorf("CurrentTokens = %d, want %d", got, c.want)
+			}
+			if !tl.Exited() {
+				t.Error("Exited() = false after Wait")
+			}
+			if err := tl.Err(); err != nil {
+				t.Errorf("Err = %v, want nil on a clean transcript", err)
+			}
+		})
+	}
+}
+
+func TestTailerCloseSuppressesReadError(t *testing.T) {
+	// Close-induced read errors are a clean stop, not a token-source failure.
+	r, w := io.Pipe()
+	tl := NewFromReader(r)
+	defer w.Close()
+	io.WriteString(w, perfPrompt(34)+perfEval(1000)+"\n")
+	waitFor(t, "CurrentTokens to reach 1034", 2*time.Second, func() bool {
+		return tl.CurrentTokens() == 1034
+	})
+	if err := tl.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := tl.Err(); err != nil {
+		t.Errorf("Err after Close = %v, want nil", err)
 	}
 }

@@ -138,6 +138,8 @@ func sampleLoop(ctx context.Context, sampler procio.Sampler, tl *tokensource.Tai
 	// smoothed for jitter).
 	const windowSize = 20
 	window := make([]trace.Sample, 0, windowSize)
+	// reportedTokenEnd keeps the clean-end notice to one line per capture.
+	reportedTokenEnd := false
 
 	for {
 		select {
@@ -180,10 +182,30 @@ func sampleLoop(ctx context.Context, sampler procio.Sampler, tl *tokensource.Tai
 				window = window[1:]
 			}
 			if !noVerdict && rate > 0 {
-				v := thrash.Judge(trace.AggregateBytesPerToken(window), tr.Topo)
+				v := thrash.JudgeWithTokenDelta(trace.AggregateBytesPerToken(window), trace.TokenDelta(window), tr.Topo)
 				fmt.Printf("  %s", v.OneLine())
 			}
 			fmt.Println()
+
+			if tl == nil || !tl.Exited() {
+				continue
+			}
+			if terr := tl.Err(); terr != nil {
+				// The token stream died (over-long line, read error): persist
+				// what was captured before surfacing it, like the pid-death
+				// path above.
+				if _, werr := persistTrace(tr, outPath); werr != nil {
+					return fmt.Errorf("token source: %d tokens: %v (also failed to write trace %s: %v)",
+						tokens, terr, outPath, werr)
+				}
+				return fmt.Errorf("token source: %d tokens: %w", tokens, terr)
+			}
+			if !reportedTokenEnd {
+				// A producer that finished its decode is a normal end: say so
+				// once and keep sampling to the end of the capture window.
+				reportedTokenEnd = true
+				fmt.Fprintf(os.Stderr, "k3thrash: token source ended at %d tokens — the per-token rate no longer advances\n", tokens)
+			}
 		}
 	}
 }

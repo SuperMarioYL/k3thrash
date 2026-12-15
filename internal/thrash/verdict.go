@@ -37,6 +37,11 @@ type Verdict struct {
 	NvmeBytesPerToken float64 `json:"nvme_bytes_per_token"`
 	// ExpectedMinReadPerToken is the topo-derived all-active-re-read baseline.
 	ExpectedMinReadPerToken float64 `json:"expected_min_read_per_token"`
+	// Measured reports whether a token delta was observed at all, so the
+	// rendered block can print n/a rather than a fabricated 0.00 B/token when
+	// nothing could be measured. Not serialized: it is derived from the trace's
+	// own samples.
+	Measured bool `json:"-"`
 }
 
 // Classification buckets.
@@ -53,12 +58,28 @@ const PathologicalThreshold = 2.0
 
 // Judge computes a Verdict from the measured NVMe bytes-per-token rate against
 // the supplied MoE topology. actualReadPerToken is Δread_bytes / Δtokens
-// (zero is valid — fully resident, no NVMe reads).
+// (zero is valid — fully resident, no NVMe reads). A positive rate is treated
+// as measured; callers that know the observed token delta use
+// JudgeWithTokenDelta instead.
 func Judge(actualReadPerToken float64, t topo.Topo) Verdict {
+	var measuredTokens uint64
+	if actualReadPerToken > 0 {
+		measuredTokens = 1
+	}
+	return JudgeWithTokenDelta(actualReadPerToken, measuredTokens, t)
+}
+
+// JudgeWithTokenDelta is Judge plus the observed token delta, which tells a
+// measured 0 B/token (tokens advanced, nothing read — a fully resident run)
+// apart from an unmeasured run (no token advanced at all, e.g. attach without
+// --token-source). Only the human rendering uses the distinction; the
+// serialized verdict is unchanged.
+func JudgeWithTokenDelta(actualReadPerToken float64, tokenDelta uint64, t topo.Topo) Verdict {
 	expectedMin := topo.ExpectedMinReadPerToken(t)
 	v := Verdict{
 		ExpectedMinReadPerToken: expectedMin,
 		NvmeBytesPerToken:       actualReadPerToken,
+		Measured:                tokenDelta > 0,
 	}
 	switch {
 	case expectedMin <= 0:
@@ -134,6 +155,8 @@ func prettify(c string) string {
 // Summary renders the multi-line block used at the top of the ASCII report.
 // The not-computable branches render n/a for both the rate and the
 // classification so the block never reports a measurement it does not have.
+// The nvme line is n/a only when nothing was measured: a measured 0 B/token
+// (a fully resident run) keeps its 0.00.
 func (v Verdict) Summary() string {
 	reuse := "n/a"
 	if v.ReuseRatio > 0 {
@@ -144,9 +167,13 @@ func (v Verdict) Summary() string {
 		rate = fmt.Sprintf("%.2f× reuse", v.RereadRateX)
 		class = prettify(v.Classification)
 	}
+	nvme := "n/a"
+	if v.Measured {
+		nvme = fmt.Sprintf("%.2f", v.NvmeBytesPerToken)
+	}
 	return fmt.Sprintf(
-		"re-read rate %s | reuse ratio %s | classification: %s\nnvme read %.2f B/token (pathological baseline %.2f B/token)",
+		"re-read rate %s | reuse ratio %s | classification: %s\nnvme read %s B/token (pathological baseline %.2f B/token)",
 		rate, reuse, class,
-		v.NvmeBytesPerToken, v.ExpectedMinReadPerToken,
+		nvme, v.ExpectedMinReadPerToken,
 	)
 }

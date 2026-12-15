@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/SuperMarioYL/k3thrash/internal/procio"
+	"github.com/SuperMarioYL/k3thrash/internal/tokensource"
 	"github.com/SuperMarioYL/k3thrash/internal/topo"
 	"github.com/SuperMarioYL/k3thrash/internal/trace"
 )
@@ -337,5 +339,146 @@ func TestSampleLoopPersistsTraceOnCancel(t *testing.T) {
 	}
 	if loaded.FinalVerdict == nil {
 		t.Error("persisted trace has no final verdict")
+	}
+}
+
+// llamaPerfPrompt / llamaPerfEval render the stock llama.cpp perf lines the
+// tokensource parses (the pair reports 1034 tokens).
+func llamaPerfPrompt(tokens int) string {
+	return fmt.Sprintf("print_timings: prompt eval time =    906.02 ms / %5d tokens (   26.65 ms per token,   37.53 tokens per second)\n", tokens)
+}
+
+func llamaPerfEval(runs int) string {
+	return fmt.Sprintf("print_timings:        eval time =  31680.83 ms / %5d runs   (   31.68 ms per token,   31.56 tokens per second)\n", runs)
+}
+
+// captureStdio redirects the process's stdout/stderr to a temp file for the
+// duration of fn and returns what was written.
+func captureStdio(t *testing.T, fn func()) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "stdio.log")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create stdio capture: %v", err)
+	}
+	oldOut, oldErr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = f, f
+	defer func() {
+		os.Stdout, os.Stderr = oldOut, oldErr
+		f.Close()
+	}()
+	fn()
+	if err := f.Sync(); err != nil {
+		t.Fatalf("sync stdio capture: %v", err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read stdio capture: %v", err)
+	}
+	return string(b)
+}
+
+func countLinesContaining(s, substr string) int {
+	n := 0
+	for _, line := range strings.Split(s, "\n") {
+		if strings.Contains(line, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+func manyIOSamples(n int) []procio.IOSample {
+	now := time.Now().UTC()
+	samples := make([]procio.IOSample, 0, n)
+	for i := 0; i < n; i++ {
+		samples = append(samples, procio.IOSample{
+			T:         now.Add(time.Duration(i) * 5 * time.Millisecond),
+			ReadBytes: uint64(i) * 1_000,
+		})
+	}
+	return samples
+}
+
+func TestSampleLoopReportsTokenSourceEnd(t *testing.T) {
+	// A producer that closes after one perf block is a normal end: attach says
+	// so once (naming the count), keeps capturing to the window end, persists a
+	// readable trace and returns nil. v0.4.0 froze the counter silently.
+	out := filepath.Join(t.TempDir(), "trace.json")
+	pr, pw := io.Pipe()
+	tl := tokensource.NewFromReader(pr)
+	defer tl.Close()
+	go func() {
+		io.WriteString(pw, llamaPerfPrompt(34))
+		io.WriteString(pw, llamaPerfEval(1000))
+		pw.Close()
+	}()
+
+	fs := &fakeSampler{samples: manyIOSamples(100), err: errors.New("never reached")}
+	tr := trace.New("kimi-k3", 123, topo.KimiK3())
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	var loopErr error
+	log := captureStdio(t, func() {
+		loopErr = sampleLoop(ctx, fs, tl, tr, out, 10*time.Millisecond, false)
+	})
+	if loopErr != nil {
+		t.Fatalf("sampleLoop on a clean token-source end: %v", loopErr)
+	}
+	if n := countLinesContaining(log, "token source"); n != 1 {
+		t.Fatalf("stderr has %d token-source lines, want exactly 1\n--- log ---\n%s", n, log)
+	}
+	if !strings.Contains(log, "token source ended at 1034 tokens") {
+		t.Errorf("token-source line does not name the final count\n--- log ---\n%s", log)
+	}
+	loaded, rerr := trace.ReadFile(out)
+	if rerr != nil {
+		t.Fatalf("trace was not persisted on a clean token-source end: %v", rerr)
+	}
+	if len(loaded.Samples) < 2 {
+		t.Errorf("persisted samples = %d, want at least 2", len(loaded.Samples))
+	}
+	if loaded.FinalVerdict == nil {
+		t.Error("persisted trace has no final verdict")
+	}
+}
+
+func TestSampleLoopSurfacesTokenSourceError(t *testing.T) {
+	// An over-long line kills the token stream. The capture must be persisted
+	// first and the error then surfaced naming the source and its count.
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "decode.log")
+	content := llamaPerfPrompt(34) + llamaPerfEval(1000) + strings.Repeat("x", (1<<20)+16)
+	if err := os.WriteFile(logPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write token source: %v", err)
+	}
+	tl, err := tokensource.New(logPath)
+	if err != nil {
+		t.Fatalf("tokensource.New: %v", err)
+	}
+	defer tl.Close()
+
+	out := filepath.Join(dir, "trace.json")
+	fs := &fakeSampler{samples: manyIOSamples(100), err: errors.New("never reached")}
+	tr := trace.New("kimi-k3", 456, topo.KimiK3())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	var loopErr error
+	captureStdio(t, func() {
+		loopErr = sampleLoop(ctx, fs, tl, tr, out, 10*time.Millisecond, false)
+	})
+	if loopErr == nil {
+		t.Fatal("sampleLoop swallowed the token-source error")
+	}
+	for _, want := range []string{"token source", "1034"} {
+		if !strings.Contains(loopErr.Error(), want) {
+			t.Errorf("error = %q, want it to contain %q", loopErr, want)
+		}
+	}
+	// The trace must already be on disk when the error is returned.
+	if _, rerr := trace.ReadFile(out); rerr != nil {
+		t.Fatalf("trace was not persisted before the token-source error: %v", rerr)
 	}
 }

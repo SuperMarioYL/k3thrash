@@ -275,3 +275,127 @@ func TestReadFileAcceptsEmptySampleTrace(t *testing.T) {
 		t.Errorf("samples = %d, want 0", len(loaded.Samples))
 	}
 }
+
+func TestTokenDelta(t *testing.T) {
+	cases := []struct {
+		name    string
+		samples []Sample
+		want    uint64
+	}{
+		{"empty", nil, 0},
+		{"single", []Sample{{TokensSoFar: 7}}, 0},
+		{"advance_0_to_10", []Sample{{TokensSoFar: 0}, {TokensSoFar: 10}}, 10},
+		{"two_advances", []Sample{{TokensSoFar: 0}, {TokensSoFar: 10}, {TokensSoFar: 25}}, 25},
+		// The per-prompt reset interval is skipped, like Append and the
+		// aggregate: 10 -> 2 contributes nothing, 2 -> 4 contributes 2.
+		{"token_reset", []Sample{
+			{TokensSoFar: 10, ReadBytes: 1_000},
+			{TokensSoFar: 2, ReadBytes: 5_000},
+			{TokensSoFar: 4, ReadBytes: 6_000},
+		}, 2},
+		// A backwards read counter is skipped too: the pair has no usable
+		// evidence even though the token counter advanced.
+		{"read_regression", []Sample{
+			{TokensSoFar: 0, ReadBytes: 1_000},
+			{TokensSoFar: 5, ReadBytes: 500},
+		}, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := TokenDelta(c.samples); got != c.want {
+				t.Errorf("TokenDelta = %d, want %d", got, c.want)
+			}
+		})
+	}
+}
+
+func TestFinalizeMeasuredVerdictRendering(t *testing.T) {
+	// A token delta was observed, so the verdict carries a real measurement —
+	// including a measured 0 B/token, which must keep printing 0.00.
+	now := time.Now().UTC()
+	measured := New("kimi-k3", 1, topo.KimiK3())
+	measured.Append(Sample{T: now, ReadBytes: 0, TokensSoFar: 0})
+	measured.Append(Sample{T: now.Add(time.Second), ReadBytes: 1_000, TokensSoFar: 10})
+	if v := measured.Finalize(); !v.Measured {
+		t.Error("Finalize verdict Measured = false, want true (10 tokens advanced)")
+	} else if sum := v.Summary(); !strings.Contains(sum, "nvme read 100.00 B/token") {
+		t.Errorf("measured Summary = %q, want the 100.00 B/token rate", sum)
+	}
+
+	resident := New("kimi-k3", 1, topo.KimiK3())
+	resident.Append(Sample{T: now, ReadBytes: 0, TokensSoFar: 0})
+	resident.Append(Sample{T: now.Add(time.Second), ReadBytes: 0, TokensSoFar: 10})
+	if v := resident.Finalize(); !v.Measured {
+		t.Error("fully resident verdict Measured = false, want true (10 tokens advanced)")
+	} else if sum := v.Summary(); !strings.Contains(sum, "nvme read 0.00 B/token") {
+		t.Errorf("resident Summary = %q, want the measured 0.00 B/token", sum)
+	}
+
+	// No token advance at all: nothing was measured, so the block must say n/a
+	// instead of pasting a fabricated 0.00 measurement.
+	unmeasured := New("kimi-k3", 1, topo.KimiK3())
+	unmeasured.Append(Sample{T: now, ReadBytes: 0, TokensSoFar: 0})
+	unmeasured.Append(Sample{T: now.Add(time.Second), ReadBytes: 5_000_000, TokensSoFar: 0})
+	if v := unmeasured.Finalize(); v.Measured {
+		t.Error("constant-token verdict Measured = true, want false")
+	} else if sum := v.Summary(); !strings.Contains(sum, "nvme read n/a") || strings.Contains(sum, "nvme read 0.00") {
+		t.Errorf("unmeasured Summary = %q, want nvme read n/a and no 0.00", sum)
+	}
+}
+
+func TestReadFilePreservesMeasuredRendering(t *testing.T) {
+	// Measured is json:"-", so a saved trace re-derives it from its samples:
+	// report must keep printing the stored rate for a measured capture.
+	tr := New("kimi-k3", 1, topo.KimiK3())
+	now := time.Now().UTC()
+	tr.Append(Sample{T: now, ReadBytes: 0, TokensSoFar: 0})
+	tr.Append(Sample{T: now.Add(time.Second), ReadBytes: 1_000, TokensSoFar: 10})
+	tr.Finalize()
+	path := filepath.Join(t.TempDir(), "trace.json")
+	if err := tr.WriteFile(path); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	loaded, err := ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if loaded.FinalVerdict == nil || !loaded.FinalVerdict.Measured {
+		t.Fatal("loaded verdict lost the measured fact")
+	}
+	if sum := loaded.FinalVerdict.Summary(); !strings.Contains(sum, "nvme read 100.00 B/token") {
+		t.Errorf("loaded Summary = %q, want the stored 100.00 B/token rate", sum)
+	}
+}
+
+func TestPerfBlockAccumulationAggregateContract(t *testing.T) {
+	// The v0.5.0 accumulation contract end-to-end: generation 1 reads 1034
+	// tokens at 1.0x baseline, generation 2 reads 1034 tokens at 3.0x. With the
+	// restarted counters accumulated the trace carries 2068 tokens, so the
+	// aggregate is total read / 2068 = 2.0x baseline (pathological). v0.4.0
+	// dropped the second pair at Append's monotonic guard and reported 1.00x
+	// partial_warm over 1034 tokens.
+	baseline := topo.ExpectedMinReadPerToken(topo.KimiK3())
+	gen1Read := uint64(1034 * baseline)
+	gen2Read := uint64(3 * 1034 * baseline)
+	now := time.Now().UTC()
+
+	tr := New("kimi-k3", 1, topo.KimiK3())
+	tr.Append(Sample{T: now, ReadBytes: 0, TokensSoFar: 0})
+	tr.Append(Sample{T: now.Add(time.Second), ReadBytes: gen1Read, TokensSoFar: 1034})
+	tr.Append(Sample{T: now.Add(2 * time.Second), ReadBytes: gen1Read + gen2Read, TokensSoFar: 2068})
+
+	want := baseline * 2.0 // 2068 tokens, 2x baseline each
+	if got := AggregateBytesPerToken(tr.Samples); math.Abs(got-want) > 1 {
+		t.Errorf("AggregateBytesPerToken = %.2f, want %.2f (±1)", got, want)
+	}
+	v := tr.Finalize()
+	if math.Abs(v.NvmeBytesPerToken-want) > 1 {
+		t.Errorf("final nvme_bytes_per_token = %.2f, want %.2f (±1)", v.NvmeBytesPerToken, want)
+	}
+	if math.Abs(v.RereadRateX-2.0) > 1e-9 {
+		t.Errorf("reread_rate_x = %.6f, want 2.0", v.RereadRateX)
+	}
+	if v.Classification != "pathological_thrash" {
+		t.Errorf("classification = %q, want pathological_thrash", v.Classification)
+	}
+}
