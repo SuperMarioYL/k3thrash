@@ -4,6 +4,14 @@ All notable changes to k3thrash are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.5.0] — 2026-12-16
+
+Release bookkeeping for the capture-path fixes in this amendment. `VERSION`,
+the Go `Version` constant, `web/site.json` `meta.content_version` and this
+heading now read v0.5.0 in lockstep, so the release tag cannot disagree with
+the binary or the site. The per-fix notes land with the slices that implement
+them.
+
 ## [v0.4.0] — 2026-11-09
 
 Correctness release from the post-ship grill: the verdict divides the read
