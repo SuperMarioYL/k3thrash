@@ -577,12 +577,18 @@ func TestOpenTokenSourceHonoursDeadline(t *testing.T) {
 }
 
 func TestOpenTokenSourceWithWriter(t *testing.T) {
+	// A live producer makes the open return a tailer; once the producer hangs
+	// up, the single blocking pass reaches EOF and Close returns. The writer
+	// finishes its write and closes the write end before the test closes the
+	// read end, so no write can race a closed descriptor (EPIPE) and no read
+	// waits on a Close that cannot wake it. The stronger "Close wakes a read
+	// held open by the producer" contract is asserted in
+	// fifo_close_linux_test.go, where the FIFO descriptor is pollable; attach
+	// itself is Linux-only.
 	fifo := mustMkfifo(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	writerOpened := make(chan struct{})
-	release := make(chan struct{})
 	writerErr := make(chan error, 1)
 	go func() {
 		f, err := os.OpenFile(fifo, os.O_WRONLY, 0)
@@ -590,16 +596,14 @@ func TestOpenTokenSourceWithWriter(t *testing.T) {
 			writerErr <- err
 			return
 		}
-		defer f.Close()
-		close(writerOpened)
 		if _, err := io.WriteString(f, llamaPerfPrompt(34)+llamaPerfEval(1000)); err != nil {
+			f.Close()
 			writerErr <- err
 			return
 		}
-		// Hold the write end open: Close must unblock the pending read instead
-		// of waiting for the producer to hang up.
-		<-release
-		writerErr <- nil
+		// Hang up (EOF for the single blocking pass) before the test closes the
+		// read end, so the completed write never races a closed descriptor.
+		writerErr <- f.Close()
 	}()
 
 	tl, err := openTokenSource(ctx, fifo)
@@ -609,13 +613,11 @@ func TestOpenTokenSourceWithWriter(t *testing.T) {
 	if tl == nil {
 		t.Fatal("openTokenSource returned no tailer although a writer appeared")
 	}
-	<-writerOpened
-	if err := tl.Close(); err != nil {
-		t.Errorf("tailer Close: %v", err)
-	}
-	close(release)
 	if werr := <-writerErr; werr != nil {
 		t.Fatalf("fifo writer: %v", werr)
+	}
+	if err := tl.Close(); err != nil {
+		t.Errorf("tailer Close: %v", err)
 	}
 }
 
