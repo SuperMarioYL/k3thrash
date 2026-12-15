@@ -14,6 +14,10 @@
     "content_version": "v0.5.0"
   },
   "hero": {
+    "eyebrow": {
+      "en": "Kimi K3 · expert thrash diagnosis",
+      "zh": "Kimi K3 · 专家抖动诊断"
+    },
     "headline": {
       "en": "Make a saved I/O trace easier to interpret.",
       "zh": "让保存的 I/O 轨迹更容易解读。"
@@ -68,8 +72,14 @@
     "source": "https://github.com/SuperMarioYL/k3thrash/blob/main/docs/demo-results.json",
     "steps": [
       {
-        "label": "Recorded run",
-        "body": "Cross-platform report from the bundled synthetic trace. No Kimi model, NVMe device or Linux process is sampled.",
+        "label": {
+          "en": "Recorded run",
+          "zh": "录制运行"
+        },
+        "body": {
+          "en": "Cross-platform report from the bundled synthetic trace. No Kimi model, NVMe device or Linux process is sampled.",
+          "zh": "基于随仓合成轨迹的跨平台报告；未采样任何 Kimi 模型、NVMe 设备或 Linux 进程。"
+        },
         "command": "python3 examples/presentation_demo.py",
         "output": "=== k3thrash report ===\nmodel: kimi-k3   pid: 4242   topo: kimi-k3 (896 experts / 16 active)\nwindow: 13:45:00Z → 13:45:25Z   samples: 6\n\nverdict:\n  re-read rate 3.00× reuse: pathological thrash\n  re-read rate 3.00× reuse | reuse ratio 0.33 | classification: pathological thrash\nnvme read 77309411328.00 B/token (pathological baseline 25769803776.00 B/token)\n\nre-read-rate sparkline (bytes/token, min-max normalized):\n  ▅▅▅▅▅\n  min 77309411328 | max 77309411328 B/token across 5 samples\n\nshare: paste the block above into your thread / issue.\n=== end k3thrash report ===",
         "image": "/assets/presentation/demo-0-light.svg",
@@ -83,8 +93,8 @@
       "zh": "本地上手"
     },
     "body": {
-      "en": "Go 1.24+ and Python 3; render the included six-sample trace without a running model.",
-      "zh": "需要 Go 1.24+ 与 Python 3；无需运行模型即可渲染随仓六点轨迹。"
+      "en": "Clone the repository, build the CLI, then render the included trace with Python 3.",
+      "zh": "克隆仓库并编译 CLI，然后用 Python 3 渲染随仓轨迹。"
     },
     "steps": [
       {
@@ -119,8 +129,18 @@
   ],
   "scene": {
     "kind": "neon-graph",
+    "caption": {
+      "en": "Illustrative scene; exact numbers come from the recorded example below.",
+      "zh": "示意场景；精确数字见下方录制示例。"
+    },
     "fallback": "/assets/presentation/scene-dark.svg",
     "fallbackLight": "/assets/presentation/scene-light.svg"
+  },
+  "footer": {
+    "tag": {
+      "en": "An I/O trace diagnostic for expert-thrash reads.",
+      "zh": "面向专家抖动读取的 I/O 轨迹诊断。"
+    }
   },
   "story": {
     "intro": {
@@ -136,19 +156,19 @@
     "sections": [
       {
         "title": {
-          "en": "Follow the operation",
-          "zh": "处理过程"
+          "en": "From a saved trace to a verdict",
+          "zh": "从保存轨迹到判定"
         },
         "body": {
-          "en": "procio samples /proc/PID/io; tokensource tails llama.cpp timing lines, including the stock perf printer prompt-eval and decode lines. trace computes deltas, thrash compares bytes per token against active-expert count times packed-expert bytes, and render produces the verdict and sparkline. The built-in kimi-k3 constants are assumptions of this implementation.",
-          "zh": "procio 采样 /proc/PID/io，tokensource 读取 llama.cpp 时序行（含原生 perf 打印的 prompt-eval 与 decode 行）；trace 计算差值，thrash 将每 token 字节与活跃专家数乘以专家打包字节的基线比较，render 输出裁决与趋势线。内置 kimi-k3 常数是当前实现采用的假设。"
+          "en": "A saved trace is read as ordered samples. Cumulative read bytes and token counts become a bytes-per-token ratio, which is compared with the selected topology's baseline — active-expert count times packed-expert bytes; the report then prints the verdict, the baseline and a sparkline. The example below renders the included six-sample fixture.",
+          "zh": "保存的轨迹按采样顺序读入；累计读取字节与 token 计数换算成每 token 字节数，与所选拓扑的基线（活跃专家数乘以专家打包字节）比较，报告随后输出判定、基线与趋势线。下例渲染随仓的六点示例轨迹。"
         },
         "image": {
           "light": "/assets/presentation/process-light.svg",
           "dark": "/assets/presentation/process-dark.svg",
           "alt": {
-            "en": "Follow the operation",
-            "zh": "处理过程"
+            "en": "From a saved trace to a verdict",
+            "zh": "从保存轨迹到判定"
           },
           "mobile": {
             "light": "/assets/presentation/process-mobile-light.svg",
@@ -158,19 +178,19 @@
       },
       {
         "title": {
-          "en": "Inside k3thrash",
-          "zh": "k3thrash 的内部流程"
+          "en": "Module boundaries",
+          "zh": "模块划分"
         },
         "body": {
-          "en": "procio samples /proc/PID/io; tokensource tails llama.cpp timing lines, including the stock perf printer prompt-eval and decode lines. trace computes deltas, thrash compares bytes per token against active-expert count times packed-expert bytes, and render produces the verdict and sparkline. The built-in kimi-k3 constants are assumptions of this implementation.",
-          "zh": "procio 采样 /proc/PID/io，tokensource 读取 llama.cpp 时序行（含原生 perf 打印的 prompt-eval 与 decode 行）；trace 计算差值，thrash 将每 token 字节与活跃专家数乘以专家打包字节的基线比较，render 输出裁决与趋势线。内置 kimi-k3 常数是当前实现采用的假设。"
+          "en": "internal/procio samples process counters, internal/tokensource parses supported llama.cpp token count lines (including the stock perf prompt-eval and decode lines), internal/trace computes deltas, internal/thrash judges against the constants in internal/topo, and internal/render writes the ASCII report. The built-in kimi-k3 constants are assumptions of this implementation.",
+          "zh": "internal/procio 采样进程计数器，internal/tokensource 解析支持的 llama.cpp token 计数行（含原生 perf 的 prompt-eval 与 decode 行），internal/trace 计算差值，internal/thrash 依据 internal/topo 中的常数判定，internal/render 输出 ASCII 报告。内置 kimi-k3 常数是当前实现采用的假设。"
         },
         "image": {
           "light": "/assets/presentation/architecture-light.svg",
           "dark": "/assets/presentation/architecture-dark.svg",
           "alt": {
-            "en": "Inside k3thrash",
-            "zh": "k3thrash 的内部流程"
+            "en": "Module boundaries",
+            "zh": "模块划分"
           },
           "mobile": {
             "light": "/assets/presentation/architecture-mobile-light.svg",
@@ -180,8 +200,8 @@
       },
       {
         "title": {
-          "en": "Connect the pieces",
-          "zh": "输入与输出"
+          "en": "Input and output routes",
+          "zh": "输入与输出路径"
         },
         "body": {
           "en": "Choose the input and output route that matches your workflow. The local example below exercises the stated subset.",
@@ -191,8 +211,8 @@
           "light": "/assets/presentation/integrations-light.svg",
           "dark": "/assets/presentation/integrations-dark.svg",
           "alt": {
-            "en": "Connect the pieces",
-            "zh": "输入与输出"
+            "en": "Input and output routes",
+            "zh": "输入与输出路径"
           },
           "mobile": {
             "light": "/assets/presentation/integrations-mobile-light.svg",
@@ -208,8 +228,8 @@
           "zh": "配置"
         },
         "body": {
-          "en": "attach uses --pid, --expert-topo, --token-source (file/FIFO or - for stdin), --out, --interval-ms, --duration (bounded capture) and --no-verdict. Use a positive interval; the default is 100ms. The built-in registry supports kimi-k3 and its aliases. Ratio <1 is healthy_warmup, 1 to <2 is partial_warm, and >=2 is pathological_thrash; these are diagnostic buckets, not independently calibrated expert-residency measurements.",
-          "zh": "attach 提供 --pid、--expert-topo、--token-source（文件/FIFO 或 - 标准输入）、--out、--interval-ms、--duration（限时采样）与 --no-verdict。采样间隔应为正数，默认 100ms。内置注册表支持 kimi-k3 及其别名。比值 <1 为 healthy_warmup，1 到 <2 为 partial_warm，>=2 为 pathological_thrash；这些是诊断分类，不是独立标定的专家驻留测量。"
+          "en": "attach uses --pid, --expert-topo, --token-source (file/FIFO or - for stdin), --out, --interval-ms, --duration (bounded capture) and --no-verdict. Use a positive interval; the default is 100ms. A regular file passed to --token-source keeps being followed, a FIFO or stdin ends at EOF with one `token source ended at N tokens` notice, and a followed file has no EOF, so end the capture with Ctrl-C or --duration. The built-in registry supports kimi-k3 and its aliases. Ratio <1 is healthy_warmup, 1 to <2 is partial_warm, and >=2 is pathological_thrash; these are diagnostic buckets, not independently calibrated expert-residency measurements.",
+          "zh": "attach 提供 --pid、--expert-topo、--token-source（文件/FIFO 或 - 标准输入）、--out、--interval-ms、--duration（限时采样）与 --no-verdict。采样间隔应为正数，默认 100ms。--token-source 指向普通文件时会持续跟踪追加的行；FIFO 或标准输入在 EOF 时结束并打印一次 `token source ended at N tokens`；被跟踪的普通文件没有 EOF，需用 Ctrl-C 或 --duration 收尾。内置注册表支持 kimi-k3 及其别名。比值 <1 为 healthy_warmup，1 到 <2 为 partial_warm，>=2 为 pathological_thrash；这些是诊断分类，不是独立标定的专家驻留测量。"
         }
       },
       {
