@@ -25,3 +25,12 @@ func TestNewOnNonLinuxReturnsErrLinuxOnly(t *testing.T) {
 		t.Errorf("New on non-Linux: err = %v, want ErrLinuxOnly", err)
 	}
 }
+
+func TestNowIsUTC(t *testing.T) {
+	// Samples are stored beside a UTC header. A local-time sample made the live
+	// line say 21:45 while the pasted report's window said 13:45 for the same
+	// capture.
+	if loc := now().Location(); loc != time.UTC {
+		t.Errorf("now() location = %v, want time.UTC", loc)
+	}
+}

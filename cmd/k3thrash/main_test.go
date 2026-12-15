@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -403,7 +404,7 @@ func manyIOSamples(n int) []procio.IOSample {
 func TestSampleLoopReportsTokenSourceEnd(t *testing.T) {
 	// A producer that closes after one perf block is a normal end: attach says
 	// so once (naming the count), keeps capturing to the window end, persists a
-	// readable trace and returns nil. v0.4.0 froze the counter silently.
+	// readable trace and returns nil. Earlier releases froze the counter silently.
 	out := filepath.Join(t.TempDir(), "trace.json")
 	pr, pw := io.Pipe()
 	tl := tokensource.NewFromReader(pr)
@@ -466,7 +467,7 @@ func TestSampleLoopSurfacesTokenSourceError(t *testing.T) {
 	defer cancel()
 
 	var loopErr error
-	captureStdio(t, func() {
+	log := captureStdio(t, func() {
 		loopErr = sampleLoop(ctx, fs, tl, tr, out, 10*time.Millisecond, false)
 	})
 	if loopErr == nil {
@@ -480,5 +481,198 @@ func TestSampleLoopSurfacesTokenSourceError(t *testing.T) {
 	// The trace must already be on disk when the error is returned.
 	if _, rerr := trace.ReadFile(out); rerr != nil {
 		t.Fatalf("trace was not persisted before the token-source error: %v", rerr)
+	}
+	// Like the sampler-error path, tell the operator the capture survived.
+	if n := countLinesContaining(log, "wrote "+out); n != 1 {
+		t.Errorf("stderr has %d 'wrote %s' lines, want exactly 1\n--- log ---\n%s", n, out, log)
+	}
+}
+
+func TestPreflightOutPath(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "trace.json")
+	before, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if err := preflightOutPath(out); err != nil {
+		t.Errorf("preflightOutPath(writable) = %v, want nil", err)
+	}
+	after, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if len(after) != len(before) {
+		t.Errorf("preflight left an entry behind: before %d, after %d", len(before), len(after))
+	}
+
+	missing := filepath.Join(dir, "missing", "trace.json")
+	err = preflightOutPath(missing)
+	if err == nil || !strings.Contains(err.Error(), missing) {
+		t.Errorf("preflightOutPath(missing parent) = %v, want an error naming %s", err, missing)
+	}
+	if _, serr := os.Stat(filepath.Dir(missing)); !os.IsNotExist(serr) {
+		t.Errorf("preflight created the missing parent: stat err = %v", serr)
+	}
+
+	if err := os.Mkdir(filepath.Join(dir, "adir"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := preflightOutPath(filepath.Join(dir, "adir")); err == nil {
+		t.Error("preflightOutPath(directory) = nil, want an error")
+	}
+}
+
+func TestRunAttachPreflightsOutBeforeSampler(t *testing.T) {
+	// A bad --out must fail before the Linux-only sampler is built, so the
+	// error is the destination's (not ErrLinuxOnly) and no capture is wasted.
+	path := filepath.Join(t.TempDir(), "missing", "trace.json")
+	err := runAttach(os.Getpid(), "kimi-k3", "", path, 100, 0, false)
+	if err == nil {
+		t.Fatal("runAttach accepted an unusable --out")
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("error = %q, want it to name %s", err, path)
+	}
+	if err == procio.ErrLinuxOnly || strings.Contains(err.Error(), "Linux-only") {
+		t.Errorf("error = %q: the preflight must run before procio.New", err)
+	}
+	for _, p := range []string{path, path + ".tmp"} {
+		if _, serr := os.Stat(p); !os.IsNotExist(serr) {
+			t.Errorf("%s exists after the rejected attach: %v", p, serr)
+		}
+	}
+	if _, serr := os.Stat(filepath.Dir(path)); !os.IsNotExist(serr) {
+		t.Errorf("the rejected attach created the parent directory: %v", serr)
+	}
+}
+
+func mustMkfifo(t *testing.T) string {
+	t.Helper()
+	fifo := filepath.Join(t.TempDir(), "k3.fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	return fifo
+}
+
+func TestOpenTokenSourceHonoursDeadline(t *testing.T) {
+	// A writer-less FIFO blocks in open(2): without racing it against the
+	// capture context, --duration could never end the run.
+	fifo := mustMkfifo(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	tl, err := openTokenSource(ctx, fifo)
+	if err != nil {
+		t.Fatalf("openTokenSource on deadline: %v", err)
+	}
+	if tl != nil {
+		t.Fatalf("openTokenSource returned a tailer with no writer")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("openTokenSource took %v, want the 120ms deadline to end it", elapsed)
+	}
+}
+
+func TestOpenTokenSourceWithWriter(t *testing.T) {
+	fifo := mustMkfifo(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	writerOpened := make(chan struct{})
+	release := make(chan struct{})
+	writerErr := make(chan error, 1)
+	go func() {
+		f, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+		if err != nil {
+			writerErr <- err
+			return
+		}
+		defer f.Close()
+		close(writerOpened)
+		if _, err := io.WriteString(f, llamaPerfPrompt(34)+llamaPerfEval(1000)); err != nil {
+			writerErr <- err
+			return
+		}
+		// Hold the write end open: Close must unblock the pending read instead
+		// of waiting for the producer to hang up.
+		<-release
+		writerErr <- nil
+	}()
+
+	tl, err := openTokenSource(ctx, fifo)
+	if err != nil {
+		t.Fatalf("openTokenSource with a live writer: %v", err)
+	}
+	if tl == nil {
+		t.Fatal("openTokenSource returned no tailer although a writer appeared")
+	}
+	<-writerOpened
+	if err := tl.Close(); err != nil {
+		t.Errorf("tailer Close: %v", err)
+	}
+	close(release)
+	if werr := <-writerErr; werr != nil {
+		t.Fatalf("fifo writer: %v", werr)
+	}
+}
+
+func TestOpenTokenSourceMissingPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "does-not-exist.log")
+	tl, err := openTokenSource(context.Background(), path)
+	if err == nil || tl != nil {
+		t.Fatalf("openTokenSource(missing) = (%v, %v), want the open error", tl, err)
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("error = %q, want it to name %s", err, path)
+	}
+}
+
+func TestSampleLoopUsesUTCClock(t *testing.T) {
+	// The live line, the stored samples and the trace header must name one UTC
+	// clock: a +08:00 sampler instant prints as its UTC time with a Z, and the
+	// persisted instants are UTC too.
+	dir := t.TempDir()
+	out := filepath.Join(dir, "trace.json")
+	stamp := time.Date(2026, 8, 5, 21, 45, 5, 0, time.FixedZone("CST", 8*3600))
+	samples := make([]procio.IOSample, 100)
+	for i := range samples {
+		samples[i] = procio.IOSample{T: stamp, ReadBytes: 0}
+	}
+	fs := &fakeSampler{samples: samples, err: errors.New("never reached")}
+	tr := trace.New("kimi-k3", 1, topo.KimiK3())
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+
+	log := captureStdio(t, func() {
+		if err := sampleLoop(ctx, fs, nil, tr, out, 10*time.Millisecond, true); err != nil {
+			t.Errorf("sampleLoop: %v", err)
+		}
+	})
+	if !strings.Contains(log, "t=13:45:05.000Z") {
+		t.Errorf("live line is not UTC-labelled\n--- log ---\n%s", log)
+	}
+
+	if _, err := trace.ReadFile(out); err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("read trace: %v", err)
+	}
+	instant := regexp.MustCompile(`"(?:started_at|ended_at|t)": "([^"]+)"`)
+	matches := instant.FindAllStringSubmatch(string(raw), -1)
+	if len(matches) < 3 {
+		t.Fatalf("trace JSON has %d instants, want started_at, ended_at and one sample\n%s", len(matches), raw)
+	}
+	for _, m := range matches {
+		if !strings.HasSuffix(m[1], "Z") {
+			t.Errorf("persisted instant %q does not end in Z", m[1])
+		}
+	}
+	if !strings.Contains(string(raw), `"t": "2026-08-05T13:45:05Z"`) {
+		t.Errorf("persisted sample is not the UTC instant\n%s", raw)
 	}
 }

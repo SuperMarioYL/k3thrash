@@ -63,16 +63,49 @@ func (tr *Trace) Append(s Sample) float64 {
 	return s.BytesPerToken
 }
 
-// RateSeries returns the per-token read-rate series (BytesPerToken per sample,
-// skipping leading zero entries that have no previous sample to delta against)
-// suitable for sparkline rendering.
+// eachCountedInterval walks the cumulative counters once and calls fn with the
+// read and token deltas of every interval in which the token counter advanced.
+//
+// Reads accumulate between token completions, so they are carried from the last
+// counted point rather than sampled per tick: a batched trace that reads for ten
+// ticks and completes ten tokens at the end must produce the same rate as the
+// per-tick trace of the same totals. When either counter goes backwards — a read
+// counter regression, or llama.cpp restarting its per-prompt token count — the
+// interval is dropped and the walk re-bases on that sample, so the broken
+// interval contributes nothing.
+func eachCountedInterval(samples []Sample, fn func(readDelta, tokenDelta uint64)) {
+	if len(samples) == 0 {
+		return
+	}
+	baseRead := samples[0].ReadBytes
+	prevTokens := samples[0].TokensSoFar
+	for _, cur := range samples[1:] {
+		if cur.ReadBytes < baseRead || cur.TokensSoFar < prevTokens {
+			baseRead = cur.ReadBytes
+			prevTokens = cur.TokensSoFar
+			continue
+		}
+		if cur.TokensSoFar == prevTokens {
+			// No token completed: leave the read base untouched so these bytes
+			// are credited to the next advancing interval.
+			continue
+		}
+		fn(cur.ReadBytes-baseRead, cur.TokensSoFar-prevTokens)
+		baseRead = cur.ReadBytes
+		prevTokens = cur.TokensSoFar
+	}
+}
+
+// RateSeries returns the per-token read-rate series suitable for sparkline
+// rendering: one entry per advancing token interval, including a measured 0
+// B/token (tokens advanced while the process read nothing — a fully resident
+// run). Derived from the same counter walk as AggregateBytesPerToken, so the
+// sparkline and the verdict cannot contradict each other.
 func (tr *Trace) RateSeries() []float64 {
 	out := make([]float64, 0, len(tr.Samples))
-	for _, s := range tr.Samples {
-		if s.BytesPerToken > 0 {
-			out = append(out, s.BytesPerToken)
-		}
-	}
+	eachCountedInterval(tr.Samples, func(readDelta, tokenDelta uint64) {
+		out = append(out, float64(readDelta)/float64(tokenDelta))
+	})
 	return out
 }
 
@@ -86,27 +119,24 @@ func (tr *Trace) Finalize() thrash.Verdict {
 }
 
 // TokenDelta returns the decode tokens observed between consecutive samples,
-// using the same monotonic guards as AggregateBytesPerToken: an interval where
-// the token counter did not advance, or went backwards (the per-prompt reset),
+// using the same counter walk as AggregateBytesPerToken: an interval where the
+// token counter did not advance, or went backwards (the per-prompt reset),
 // contributes nothing. The verdict uses it to tell "nothing was measured" from
 // a measured 0 B/token.
 func TokenDelta(samples []Sample) uint64 {
 	var delta uint64
-	for i := 1; i < len(samples); i++ {
-		prev, cur := samples[i-1], samples[i]
-		if cur.TokensSoFar <= prev.TokensSoFar || cur.ReadBytes < prev.ReadBytes {
-			continue
-		}
-		delta += cur.TokensSoFar - prev.TokensSoFar
-	}
+	eachCountedInterval(samples, func(_, tokenDelta uint64) {
+		delta += tokenDelta
+	})
 	return delta
 }
 
 // AggregateBytesPerToken returns the trace-wide NVMe read rate over the
-// cumulative counters: total Δread_bytes / total Δtokens across consecutive
-// sample pairs whose token counter advanced (the same monotonic guard Append
-// uses, so a llama.cpp per-prompt counter reset is skipped rather than
-// underflowed).
+// cumulative counters: total Δread_bytes / total Δtokens, where a token
+// interval is credited with every byte read since the last counted point. Reads
+// that accumulated while no token completed are therefore carried into the next
+// interval instead of being discarded, and the result no longer depends on how
+// the same totals happen to be distributed across samples.
 //
 // It deliberately does not average the per-sample BytesPerToken values: a
 // resident run reads nothing during most tokens, and averaging only the samples
@@ -117,14 +147,10 @@ func TokenDelta(samples []Sample) uint64 {
 // fully resident), the not-computable sentinel the verdict engine documents.
 func AggregateBytesPerToken(samples []Sample) float64 {
 	var readDelta, tokenDelta uint64
-	for i := 1; i < len(samples); i++ {
-		prev, cur := samples[i-1], samples[i]
-		if cur.TokensSoFar <= prev.TokensSoFar || cur.ReadBytes < prev.ReadBytes {
-			continue
-		}
-		readDelta += cur.ReadBytes - prev.ReadBytes
-		tokenDelta += cur.TokensSoFar - prev.TokensSoFar
-	}
+	eachCountedInterval(samples, func(r, t uint64) {
+		readDelta += r
+		tokenDelta += t
+	})
 	if tokenDelta == 0 {
 		return 0
 	}

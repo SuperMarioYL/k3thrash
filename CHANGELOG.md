@@ -6,11 +6,73 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [v0.5.0] — 2026-12-16
 
-Release bookkeeping for the capture-path fixes in this amendment. `VERSION`,
-the Go `Version` constant, `web/site.json` `meta.content_version` and this
-heading now read v0.5.0 in lockstep, so the release tag cannot disagree with
-the binary or the site. The per-fix notes land with the slices that implement
-them.
+Correctness release for the capture path: a regular-file `--token-source` is
+followed instead of read once, a token stream that ends is reported, a restarted
+perf counter accumulates, attach validates `--out` before sampling and honours
+`--duration` through a writer-less FIFO, the aggregate and sparkline come from
+one counters walk, and the pasted report prints one UTC-labelled window and a
+rate whose label matches its bucket.
+
+### token-source-follow-and-report
+- A regular file passed to `--token-source` is now followed: lines appended
+  after attach starts are parsed (earlier releases read to EOF at open time and
+  froze the counter at zero). A line split across two writes is parsed exactly
+  once, and an over-long line still stops the reader with `bufio.ErrTooLong`.
+- `tokensource.Tailer` exposes `Err()` and `Exited()`. A clean stream end prints
+  one `token source ended at N tokens — the per-token rate no longer advances`
+  notice and the capture continues; a read error persists the trace first and
+  then fails with the source name and count.
+- An unmeasured run no longer prints `0.00 B/token`: `Verdict.Measured`
+  (`json:"-"`, re-derived by `ReadFile`) drives `nvme read n/a`, while a measured
+  0 B/token resident run keeps `0.00`. `JudgeWithTokenDelta` carries the token
+  delta `trace.TokenDelta` observed.
+
+### perf-blocks-accumulate
+- A llama.cpp perf source that restarts its counters between blocks now
+  accumulates: a block whose own total does not advance starts a new epoch and
+  is added to a running base (`34/1000` + `34/1000` = 2068, not 1034). The stock
+  cumulative shape keeps the pinned per-component maxima (`34/1000` + `68/2000`
+  = 2068), and the total-time line is still ignored.
+
+### attach-out-path-preflight
+- `attach` probes the `--out` destination before the sampler and the token
+  source: a missing parent directory (or a path naming a directory) fails
+  immediately instead of discarding the completed capture at shutdown. The
+  parent is probed, never created, and the probe is removed.
+
+### counter-derived-rate-series
+- `AggregateBytesPerToken` and `RateSeries` now come from one cumulative-counter
+  walk: reads accumulated while no token completed are carried into the next
+  advancing interval, and a measured 0 B/token interval is kept. A trace that
+  reads in one batch no longer drops most of its bytes or renders a one-bar
+  sparkline beside a contradicting aggregate. Token-reset and read-regression
+  intervals are still dropped.
+
+### verdict-displayed-rate-bucket
+- The shareable one-liner and the summary print `%.2f` and classify that printed
+  value, so the rate and its label cannot disagree at the thresholds: `0.96×
+  reuse: healthy warmup` stays healthy, `1.96× reuse: partial warm` stays
+  partial, and the one-liner now reads `3.20×` instead of `3.2×`. The serialized
+  `reread_rate_x`/`classification` keep their exact values.
+
+### token-source-open-honours-deadline
+- `attach` installs the signal/`--duration` context and prints its banner before
+  opening `--token-source`, and races the open against that context. A
+  writer-less FIFO therefore ends at the deadline, prints one warning naming the
+  source, writes the valid zero-sample trace and exits 0 with the
+  `wrote <path>` line instead of hanging before any output. A live writer takes
+  the unchanged path.
+
+### report-window-single-clock
+- The sampler stamps samples in UTC, attach prints the live timestamp with a
+  trailing `Z`, and the report window is rendered from the stored UTC instants
+  as `13:45:00Z → 13:45:25Z`. The console and the pasted block now name the same
+  clock (earlier releases mixed local samples with a UTC header).
+- The token-source error path also prints `wrote <path>` like the sampler-error
+  path, so an operator learns the capture survived. The release surfaces
+  (`VERSION`, the Go `Version` constant, this heading, `web/site.json`) move to
+  v0.5.0 in lockstep, and the README/site demo block is regenerated from
+  `examples/presentation_demo.py`.
 
 ## [v0.4.0] — 2026-11-09
 

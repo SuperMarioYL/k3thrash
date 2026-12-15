@@ -3,6 +3,8 @@ package thrash
 import (
 	"encoding/json"
 	"math"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -54,14 +56,77 @@ func TestVerdictOneLine(t *testing.T) {
 
 	v := Judge(baseline*3.2, tt)
 	got := v.OneLine()
-	if want := "re-read rate 3.2× reuse: pathological thrash"; got != want {
+	if want := "re-read rate 3.20× reuse: pathological thrash"; got != want {
 		t.Errorf("OneLine() = %q, want %q", got, want)
 	}
 
 	v2 := Judge(baseline*0.9, tt)
 	got2 := v2.OneLine()
-	if want := "re-read rate 0.9× reuse: healthy warmup"; got2 != want {
+	if want := "re-read rate 0.90× reuse: healthy warmup"; got2 != want {
 		t.Errorf("OneLine() = %q, want %q", got2, want)
+	}
+}
+
+func TestDisplayedRateMatchesBucket(t *testing.T) {
+	// The printed rate and its label must come from the same quantized value:
+	// rounding across a documented threshold may not leave the label in the old
+	// bucket (earlier releases printed "1.0× healthy" and "2.0× partial").
+	tt := topo.KimiK3()
+	baseline := topo.ExpectedMinReadPerToken(tt)
+	rows := []struct {
+		multiplier float64
+		rate       string
+		label      string
+	}{
+		{0.96, "0.96", "healthy warmup"},
+		{1.04, "1.04", "partial warm"},
+		{1.96, "1.96", "partial warm"},
+		{2.04, "2.04", "pathological thrash"},
+		{3.2, "3.20", "pathological thrash"},
+	}
+	shownPattern := regexp.MustCompile(`re-read rate ([\d.]+)× reuse`)
+	for _, row := range rows {
+		t.Run(row.rate, func(t *testing.T) {
+			v := Judge(baseline*row.multiplier, tt)
+			oneLine := v.OneLine()
+			if !strings.Contains(oneLine, "× reuse: "+row.label) {
+				t.Errorf("OneLine = %q, want label %q", oneLine, row.label)
+			}
+			m := shownPattern.FindStringSubmatch(oneLine)
+			if m == nil || m[1] != row.rate {
+				t.Fatalf("OneLine = %q, want displayed rate %s", oneLine, row.rate)
+			}
+			sum := v.Summary()
+			if !strings.HasPrefix(sum, "re-read rate "+row.rate+"× reuse") {
+				t.Errorf("Summary = %q, want the same %s rate digits", sum, row.rate)
+			}
+			if !strings.Contains(sum, "classification: "+row.label) {
+				t.Errorf("Summary = %q, want label %q", sum, row.label)
+			}
+			// The label is the documented bucket of the printed rate.
+			parsed, err := strconv.ParseFloat(m[1], 64)
+			if err != nil {
+				t.Fatalf("parse displayed rate %q: %v", m[1], err)
+			}
+			if got := prettify(classify(parsed)); got != row.label {
+				t.Errorf("classify(%.2f) = %q, want the printed label %q", parsed, got, row.label)
+			}
+			// The serialized verdict keeps its exact, unquantized values.
+			if math.Abs(v.RereadRateX-row.multiplier) > 0.01 {
+				t.Errorf("serialized reread_rate_x = %.4f, want %.2f", v.RereadRateX, row.multiplier)
+			}
+		})
+	}
+
+	// The 0.96x verdict still serializes the exact value and the exact bucket.
+	raw, err := json.Marshal(Judge(baseline*0.96, tt))
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	for _, want := range []string{`"reread_rate_x":0.96`, `"classification":"healthy_warmup"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("serialized verdict = %s, want %s", raw, want)
+		}
 	}
 }
 

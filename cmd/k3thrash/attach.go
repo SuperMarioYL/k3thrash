@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -63,6 +64,12 @@ func runAttach(pid int, expertTopoName, tokenSource, outPath string, intervalMs,
 	if !ok {
 		return fmt.Errorf("unknown --expert-topo %q (v0.1 ships only kimi-k3)", expertTopoName)
 	}
+	// The only trace write happens at shutdown, when the captured samples are
+	// the sole copy: probe the destination before spending a capture window on
+	// a path that cannot be written.
+	if err := preflightOutPath(outPath); err != nil {
+		return err
+	}
 	interval, hz := sampleInterval(intervalMs)
 	sampler, err := procio.New(pid, procio.Options{Interval: interval})
 	if err != nil {
@@ -70,19 +77,11 @@ func runAttach(pid int, expertTopoName, tokenSource, outPath string, intervalMs,
 	}
 	defer sampler.Close()
 
-	var tl *tokensource.Tailer
-	if tokenSource != "" {
-		tl, err = tokensource.New(tokenSource)
-		if err != nil {
-			return err
-		}
-		defer tl.Close()
-	}
-
+	// Install the shutdown context and announce the capture before opening the
+	// token source: open(2) on a writer-less FIFO blocks until a writer appears,
+	// so --duration must already be able to end a capture that never gets one.
 	ctx, stop := attachContext(context.Background(), time.Duration(durationS)*time.Second)
 	defer stop()
-
-	tr := trace.New(tt.Name, pid, tt)
 
 	fmt.Fprintf(os.Stderr, "k3thrash: attaching to pid %d (%s) @%dHz → %s\n",
 		pid, tt.Name, hz, outPath)
@@ -91,7 +90,83 @@ func runAttach(pid int, expertTopoName, tokenSource, outPath string, intervalMs,
 	}
 	fmt.Fprintln(os.Stderr, "  Ctrl-C to stop and write the final trace + verdict.")
 
+	tl, err := openTokenSource(ctx, tokenSource)
+	if err != nil {
+		return err
+	}
+	tr := trace.New(tt.Name, pid, tt)
+	if tokenSource != "" && tl == nil {
+		// The capture window ended while the open was still blocked: no writer
+		// ever appeared, so there is no token count to measure. The zero-sample
+		// trace is still valid and is written through the normal persist path.
+		fmt.Fprintf(os.Stderr, "k3thrash: token source %s: no writer appeared before the capture window ended — the per-token rate was not measured\n", tokenSource)
+		return persistAndReport(tr, outPath)
+	}
+	if tl != nil {
+		defer tl.Close()
+	}
+
 	return sampleLoop(ctx, sampler, tl, tr, outPath, interval, noVerdict)
+}
+
+// preflightOutPath verifies that outPath is writable before sampling starts. A
+// missing parent directory is reported, never auto-created: a --out typo should
+// fail loudly instead of silently creating a tree and losing the capture at
+// shutdown. The writability probe is removed again, leaving the directory
+// listing unchanged.
+func preflightOutPath(outPath string) error {
+	if st, err := os.Stat(outPath); err == nil && st.IsDir() {
+		return fmt.Errorf("k3thrash: --out %s is a directory; pass a trace file path", outPath)
+	}
+	dir := filepath.Dir(outPath)
+	probe, err := os.CreateTemp(dir, ".k3thrash-probe-*")
+	if err != nil {
+		return fmt.Errorf("k3thrash: --out %s: parent directory is not writable: %w", outPath, err)
+	}
+	name := probe.Name()
+	if err := probe.Close(); err != nil {
+		os.Remove(name)
+		return fmt.Errorf("k3thrash: --out %s: probe %s: %w", outPath, name, err)
+	}
+	if err := os.Remove(name); err != nil {
+		return fmt.Errorf("k3thrash: --out %s: remove probe %s: %w", outPath, name, err)
+	}
+	return nil
+}
+
+// openTokenSource opens path while racing the open against ctx. os.Open on a
+// FIFO with no writer blocks until a writer appears, so a bounded capture
+// started against a leftover `2> /tmp/k3.fifo` would otherwise hang before the
+// banner, the deadline or any trace existed. On ctx expiry it returns (nil,
+// nil): no source appeared, and the caller writes the valid zero-sample trace.
+// The abandoned open goroutine shares no state with the capture and exits with
+// the process.
+func openTokenSource(ctx context.Context, path string) (*tokensource.Tailer, error) {
+	if path == "" {
+		return nil, nil
+	}
+	type opened struct {
+		tl  *tokensource.Tailer
+		err error
+	}
+	result := make(chan opened, 1)
+	go func() {
+		tl, err := tokensource.New(path)
+		result <- opened{tl: tl, err: err}
+	}()
+	select {
+	case r := <-result:
+		return r.tl, r.err
+	case <-ctx.Done():
+		// A genuine open error (a missing path) still wins if it is already
+		// available at the same instant the deadline fires.
+		select {
+		case r := <-result:
+			return r.tl, r.err
+		default:
+			return nil, nil
+		}
+	}
 }
 
 // attachContext composes the attach shutdown context. The signal set is
@@ -144,12 +219,7 @@ func sampleLoop(ctx context.Context, sampler procio.Sampler, tl *tokensource.Tai
 	for {
 		select {
 		case <-ctx.Done():
-			v, err := persistTrace(tr, outPath)
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(os.Stderr, "\nk3thrash: wrote %s — %s\n", outPath, v.OneLine())
-			return nil
+			return persistAndReport(tr, outPath)
 		case <-ticker.C:
 			s, err := sampler.Read()
 			if err != nil {
@@ -167,13 +237,14 @@ func sampleLoop(ctx context.Context, sampler procio.Sampler, tl *tokensource.Tai
 				tokens = tl.CurrentTokens()
 			}
 			smp := trace.Sample{
-				T:           s.T,
+				T:           s.T.UTC(),
 				ReadBytes:   s.ReadBytes,
 				TokensSoFar: tokens,
 			}
 			rate := tr.Append(smp)
-			// Live line: timestamp, read_bytes cumulative, rate B/tok.
-			fmt.Printf("t=%s read=%d B", s.T.Format("15:04:05.000"), s.ReadBytes)
+			// Live line: UTC timestamp (matching the stored trace and the pasted
+			// report), cumulative read_bytes, rate B/tok.
+			fmt.Printf("t=%sZ read=%d B", s.T.UTC().Format("15:04:05.000"), s.ReadBytes)
 			if rate > 0 {
 				fmt.Printf(" rate=%.0f B/tok", rate)
 			}
@@ -193,11 +264,12 @@ func sampleLoop(ctx context.Context, sampler procio.Sampler, tl *tokensource.Tai
 			if terr := tl.Err(); terr != nil {
 				// The token stream died (over-long line, read error): persist
 				// what was captured before surfacing it, like the pid-death
-				// path above.
+				// path above — and tell the operator the capture survived.
 				if _, werr := persistTrace(tr, outPath); werr != nil {
 					return fmt.Errorf("token source: %d tokens: %v (also failed to write trace %s: %v)",
 						tokens, terr, outPath, werr)
 				}
+				fmt.Fprintf(os.Stderr, "\nk3thrash: token source failed — wrote %s so far\n", outPath)
 				return fmt.Errorf("token source: %d tokens: %w", tokens, terr)
 			}
 			if !reportedTokenEnd {
@@ -218,4 +290,16 @@ func persistTrace(tr *trace.Trace, outPath string) (thrash.Verdict, error) {
 		return v, fmt.Errorf("write trace %s: %w", outPath, err)
 	}
 	return v, nil
+}
+
+// persistAndReport writes the trace and prints the documented
+// "wrote <path> — <verdict>" line. Shared by the clean shutdown paths so an
+// operator always learns where the capture went.
+func persistAndReport(tr *trace.Trace, outPath string) error {
+	v, err := persistTrace(tr, outPath)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "\nk3thrash: wrote %s — %s\n", outPath, v.OneLine())
+	return nil
 }

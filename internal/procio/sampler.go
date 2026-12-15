@@ -34,8 +34,11 @@ func DefaultOptions() Options {
 	return Options{Interval: 100 * time.Millisecond}
 }
 
-// now is a seam for tests; the linux reader stamps each IOSample with it.
-func now() time.Time { return time.Now() }
+// now is a seam for tests; the linux reader stamps each IOSample with it. It
+// returns UTC so the live console line, the stored samples and the trace header
+// all name one clock (a local-time sample beside a UTC header produced an
+// eight-hour disagreement in the same pasted report).
+func now() time.Time { return time.Now().UTC() }
 
 // New constructs a Sampler for the given pid. On Linux it opens
 // /proc/<pid>/io; elsewhere it returns ErrLinuxOnly so callers can surface a

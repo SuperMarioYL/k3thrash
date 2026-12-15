@@ -16,8 +16,11 @@ func Report(tr *trace.Trace) string {
 	b.WriteString("=== k3thrash report ===\n")
 	fmt.Fprintf(&b, "model: %s   pid: %d   topo: %s (%d experts / %d active)\n",
 		tr.Model, tr.PID, tr.Topo.Name, tr.Topo.NExperts, tr.Topo.NActive)
-	fmt.Fprintf(&b, "window: %s → %s   samples: %d\n",
-		tr.StartedAt.Format("15:04:05"), tr.EndedAt.Format("15:04:05"), len(tr.Samples))
+	// Both instants were stored in UTC, and the trailing Z makes the pasted
+	// block name the same clock the live console did (earlier releases printed a bare
+	// local-looking time that disagreed with the samples' zone).
+	fmt.Fprintf(&b, "window: %sZ → %sZ   samples: %d\n",
+		tr.StartedAt.UTC().Format("15:04:05"), tr.EndedAt.UTC().Format("15:04:05"), len(tr.Samples))
 
 	if tr.FinalVerdict != nil {
 		b.WriteString("\nverdict:\n  ")

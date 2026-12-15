@@ -70,10 +70,10 @@ The synthetic trace is classified as pathological thrash at 3.0x its configured 
 ```text
 === k3thrash report ===
 model: kimi-k3   pid: 4242   topo: kimi-k3 (896 experts / 16 active)
-window: 13:45:00 → 13:45:25   samples: 6
+window: 13:45:00Z → 13:45:25Z   samples: 6
 
 verdict:
-  re-read rate 3.0× reuse: pathological thrash
+  re-read rate 3.00× reuse: pathological thrash
   re-read rate 3.00× reuse | reuse ratio 0.33 | classification: pathological thrash
 nvme read 77309411328.00 B/token (pathological baseline 25769803776.00 B/token)
 

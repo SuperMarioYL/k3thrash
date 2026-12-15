@@ -10,6 +10,7 @@ package thrash
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/SuperMarioYL/k3thrash/internal/topo"
 )
@@ -121,11 +122,20 @@ func classify(rereadRateX float64) string {
 // at all), so there is no reuse reading to report.
 const notComputable = "not computable (no measurable read per token)"
 
+// shownRate quantizes the re-read rate to the two decimals the human lines
+// print, so the printed digits and their bucket label are derived from the same
+// value. Previously the exact ratio was classified but printed with %.1f: 0.96x read
+// "1.0× reuse: healthy warmup" (the rule puts 1.0 in partial), and 1.96x read
+// "2.0× reuse: partial warm" (the rule puts 2.0 in pathological).
+func shownRate(x float64) float64 {
+	return math.Round(x*100) / 100
+}
+
 // OneLine renders the rolling one-line verdict an operator reads live and
 // pastes into an issue thread, e.g.:
 //
-//	re-read rate 3.2× reuse: pathological thrash
-//	re-read rate 0.9× reuse: healthy warmup
+//	re-read rate 3.20× reuse: pathological thrash
+//	re-read rate 0.90× reuse: healthy warmup
 //	re-read rate n/a: not computable (no measurable read per token)
 //
 // The "× reuse" suffix echoes the mvp_plan readme pitch so the verdict an
@@ -137,7 +147,8 @@ func (v Verdict) OneLine() string {
 	if v.RereadRateX <= 0 {
 		return "re-read rate n/a: " + notComputable
 	}
-	return fmt.Sprintf("re-read rate %.1f× reuse: %s", v.RereadRateX, prettify(v.Classification))
+	shown := shownRate(v.RereadRateX)
+	return fmt.Sprintf("re-read rate %.2f× reuse: %s", shown, prettify(classify(shown)))
 }
 
 func prettify(c string) string {
@@ -164,8 +175,9 @@ func (v Verdict) Summary() string {
 	}
 	rate, class := "n/a", notComputable
 	if v.RereadRateX > 0 {
-		rate = fmt.Sprintf("%.2f× reuse", v.RereadRateX)
-		class = prettify(v.Classification)
+		shown := shownRate(v.RereadRateX)
+		rate = fmt.Sprintf("%.2f× reuse", shown)
+		class = prettify(classify(shown))
 	}
 	nvme := "n/a"
 	if v.Measured {

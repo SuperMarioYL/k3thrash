@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SuperMarioYL/k3thrash/internal/thrash"
 	"github.com/SuperMarioYL/k3thrash/internal/topo"
 )
 
@@ -208,10 +209,153 @@ func TestAggregateBytesPerToken(t *testing.T) {
 	if v.Classification != "healthy_warmup" {
 		t.Errorf("classification = %q, want healthy_warmup (0.10x baseline)", v.Classification)
 	}
-	// The sparkline still shows the per-sample shape: one reading sample.
-	if got := len(tr.RateSeries()); got != 1 {
-		t.Errorf("RateSeries length = %d, want 1", got)
+	// The sparkline now measures every advancing interval: eight intervals that
+	// read nothing plus the 8->10 interval (26e9 over 2 tokens = 13e9).
+	series := tr.RateSeries()
+	if got := len(series); got != 9 {
+		t.Fatalf("RateSeries length = %d, want 9", got)
 	}
+	for i := 0; i < 8; i++ {
+		if series[i] != 0 {
+			t.Errorf("RateSeries[%d] = %g, want 0 (no reads in that interval)", i, series[i])
+		}
+	}
+	if series[8] != 13_000_000_000 {
+		t.Errorf("RateSeries[8] = %g, want 13e9 (26e9 over 2 tokens)", series[8])
+	}
+}
+
+func TestAggregateCarriesStalledReads(t *testing.T) {
+	// The aggregate must be total Δread_bytes / total Δtokens however the same
+	// totals are distributed across samples. Earlier releases skipped every interval where
+	// no token completed, so a batched trace discarded most of its reads.
+	const perToken = 77_309_411_328
+	now := time.Now().UTC()
+	perTick := make([]Sample, 0, 11)
+	batched := make([]Sample, 0, 11)
+	for i := 0; i <= 10; i++ {
+		perTick = append(perTick, Sample{
+			T:           now.Add(time.Duration(i) * 100 * time.Millisecond),
+			ReadBytes:   uint64(perToken * i),
+			TokensSoFar: uint64(i),
+		})
+		// The batched-identical trace reports the same totals without a token
+		// completing until the last sample.
+		tokens, read := uint64(0), uint64(0)
+		if i == 10 {
+			tokens, read = 10, uint64(perToken)*10
+		}
+		batched = append(batched, Sample{
+			T:           now.Add(time.Duration(i) * 100 * time.Millisecond),
+			ReadBytes:   read,
+			TokensSoFar: tokens,
+		})
+	}
+	// The reproduced finding's trace ends 1,000,000 B above the per-tick final
+	// sample over the same ten tokens.
+	batchedFinding := make([]Sample, len(batched))
+	copy(batchedFinding, batched)
+	batchedFinding[len(batchedFinding)-1].ReadBytes += 1_000_000
+
+	realistic := []Sample{
+		{ReadBytes: 0, TokensSoFar: 0},
+		{ReadBytes: 10_000_000_000, TokensSoFar: 0},
+		{ReadBytes: 20_000_000_000, TokensSoFar: 1},
+		{ReadBytes: 30_000_000_000, TokensSoFar: 1},
+		{ReadBytes: 40_000_000_000, TokensSoFar: 2},
+	}
+
+	cases := []struct {
+		name       string
+		samples    []Sample
+		want       float64
+		wantClass  string
+		wantReread float64
+	}{
+		{"per_tick", perTick, perToken, "pathological_thrash", 3.0},
+		{"batched_identical", batched, perToken, "pathological_thrash", 3.0},
+		{"batched_finding", batchedFinding, perToken + 100_000, "pathological_thrash", 3.0},
+		{"realistic_carried", realistic, 20_000_000_000, "", 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := AggregateBytesPerToken(c.samples)
+			if math.Abs(got-c.want) > 1 {
+				t.Errorf("AggregateBytesPerToken = %.0f, want %.0f (±1)", got, c.want)
+			}
+			if got := TokenDelta(c.samples); got != 10 && c.name != "realistic_carried" {
+				t.Errorf("TokenDelta = %d, want 10", got)
+			}
+			if c.wantClass == "" {
+				return
+			}
+			v := thrash.Judge(got, topo.KimiK3())
+			if v.Classification != c.wantClass {
+				t.Errorf("classification = %q, want %q", v.Classification, c.wantClass)
+			}
+			if math.Abs(v.RereadRateX-c.wantReread) > 0.01 {
+				t.Errorf("reread_rate_x = %.6f, want %.1f", v.RereadRateX, c.wantReread)
+			}
+		})
+	}
+}
+
+func TestRateSeriesIncludesResidentTokens(t *testing.T) {
+	// A token that read nothing is a measured 0 B/token, not a missing value.
+	// The 100-sample trigger (tokens 0..99, read_bytes 0 through token 4 then
+	// 300e9 from token 5) must yield 99 entries with min 0 / max 300e9 — earlier
+	// releases rendered a one-bar sparkline reading only the single reading sample.
+	tr := New("kimi-k3", 1, topo.KimiK3())
+	now := time.Now().UTC()
+	for i := 0; i < 100; i++ {
+		read := uint64(0)
+		if i >= 5 {
+			read = 300_000_000_000
+		}
+		tr.Append(Sample{T: now.Add(time.Duration(i) * time.Second), ReadBytes: read, TokensSoFar: uint64(i)})
+	}
+	got := tr.RateSeries()
+	if len(got) != 99 {
+		t.Fatalf("len(RateSeries) = %d, want 99 advancing intervals", len(got))
+	}
+	if got[0] != 0 || got[4] != 300_000_000_000 || got[98] != 0 {
+		t.Errorf("RateSeries edges = [%g ... %g ... %g], want [0 ... 3e11 ... 0]", got[0], got[4], got[98])
+	}
+	if mn, mx := minMax(got); mn != 0 || mx != 300_000_000_000 {
+		t.Errorf("RateSeries min/max = %g/%g, want 0/3e11", mn, mx)
+	}
+
+	// A fully resident 100-sample fixture (tokens advance, read_bytes flat)
+	// yields 99 measured zeros instead of no series at all.
+	resident := New("kimi-k3", 1, topo.KimiK3())
+	for i := 0; i < 100; i++ {
+		resident.Append(Sample{T: now.Add(time.Duration(i) * time.Second), ReadBytes: 0, TokensSoFar: uint64(i)})
+	}
+	residentSeries := resident.RateSeries()
+	if len(residentSeries) != 99 {
+		t.Fatalf("resident len(RateSeries) = %d, want 99", len(residentSeries))
+	}
+	for i, v := range residentSeries {
+		if v != 0 {
+			t.Fatalf("resident RateSeries[%d] = %g, want 0", i, v)
+		}
+	}
+}
+
+func minMax(xs []float64) (float64, float64) {
+	if len(xs) == 0 {
+		return 0, 0
+	}
+	mn, mx := xs[0], xs[0]
+	for _, x := range xs {
+		if x < mn {
+			mn = x
+		}
+		if x > mx {
+			mx = x
+		}
+	}
+	return mn, mx
 }
 
 func TestAggregateSkipsTokenReset(t *testing.T) {
@@ -367,12 +511,37 @@ func TestReadFilePreservesMeasuredRendering(t *testing.T) {
 	}
 }
 
+func TestReadFilePreservesResidentMeasuredRendering(t *testing.T) {
+	// The same re-derivation must keep a fully resident saved trace measured:
+	// tokens advanced while read_bytes stayed flat, so a post-hoc report prints
+	// the measured 0.00 B/token instead of n/a.
+	tr := New("kimi-k3", 1, topo.KimiK3())
+	now := time.Now().UTC()
+	tr.Append(Sample{T: now, ReadBytes: 0, TokensSoFar: 0})
+	tr.Append(Sample{T: now.Add(time.Second), ReadBytes: 0, TokensSoFar: 10})
+	tr.Finalize()
+	path := filepath.Join(t.TempDir(), "trace.json")
+	if err := tr.WriteFile(path); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	loaded, err := ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if loaded.FinalVerdict == nil || !loaded.FinalVerdict.Measured {
+		t.Fatal("loaded resident verdict lost the measured fact")
+	}
+	if sum := loaded.FinalVerdict.Summary(); !strings.Contains(sum, "nvme read 0.00 B/token") {
+		t.Errorf("loaded resident Summary = %q, want the measured 0.00 B/token", sum)
+	}
+}
+
 func TestPerfBlockAccumulationAggregateContract(t *testing.T) {
 	// The v0.5.0 accumulation contract end-to-end: generation 1 reads 1034
 	// tokens at 1.0x baseline, generation 2 reads 1034 tokens at 3.0x. With the
 	// restarted counters accumulated the trace carries 2068 tokens, so the
-	// aggregate is total read / 2068 = 2.0x baseline (pathological). v0.4.0
-	// dropped the second pair at Append's monotonic guard and reported 1.00x
+	// aggregate is total read / 2068 = 2.0x baseline (pathological). Earlier
+	// releases dropped the second pair at Append's monotonic guard and reported 1.00x
 	// partial_warm over 1034 tokens.
 	baseline := topo.ExpectedMinReadPerToken(topo.KimiK3())
 	gen1Read := uint64(1034 * baseline)

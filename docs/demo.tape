@@ -19,7 +19,7 @@ Sleep 500ms
 # report renders verdict one-liner + detail + sparkline
 Sleep 3500ms
 
-Type "# verdict: re-read rate 3.0x reuse -> pathological thrash"
+Type "# verdict: re-read rate 3.00x reuse -> pathological thrash"
 Enter
 Sleep 1500ms
 
